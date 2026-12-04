@@ -33,7 +33,7 @@ The add-on adds a **Ship Prep** tab to the 3D Viewport sidebar with numbered ste
 
 ## Install
 
-1. Download `ship_print_prep.py` from the [latest release](../../releases/latest).
+1. Download `ship_print_prep.py` from the [latest release](../../releases/latest), or [download it straight from here](https://github.com/duxluxvitae/ship-print-prep/raw/main/ship_print_prep.py).
 2. In Blender, open **Edit > Preferences > Add-ons**.
 3. Click the **v** menu at the top right and choose **Install from Disk...** (in Blender 4.1 and older it's the **Install...** button).
 4. Pick `ship_print_prep.py` and make sure **Ship Print Prep** is ticked.

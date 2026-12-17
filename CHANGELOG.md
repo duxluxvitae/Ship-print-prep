@@ -12,11 +12,11 @@
 - Gear doors that a gear clip moves go with the stow pose only when the pose closes them. If the pose swings a door down (open), the door stays as imported (fixes open belly bays on the Gladius and Eclipse).
 - Gear-bay door parts (names with door/hatch/cover/flap) are never sorted into "Bay interiors".
 
-### Per-ship settings (spp_settings.json next to scene.blend)
-- leave_out_re: parts to leave out (for example the Talon winglets and the F7A Mk2 pilot seat).
-- gear_out_re: extra gear parts to leave out.
-- keep_re: parts always kept, even if they look like interior (for example the Valkyrie doors, step plates and Ramp_outer).
-- part_transforms: hand-placed world matrices for named parts (for example the Gladiator wing feet, the Ion/Inferno centre hatches and the Arrow gear doors). Step 4 reports how many parts were moved.
+### Per-ship settings (step 4, saved in the .blend)
+- Leave out (names): parts to leave out (for example the Talon winglets and the F7A Mk2 pilot seat).
+- Gear to leave out (names): extra gear parts to leave out.
+- Always keep (names): parts always kept, even if they look like interior (for example the Valkyrie doors, step plates and Ramp_outer).
+- Part moves (part_transforms, no panel field yet; set it from Python): hand-placed world matrices for named parts (for example the Gladiator wing feet, the Ion/Inferno centre hatches and the Arrow gear doors). Step 4 reports how many parts were moved.
 
 ### Decals, damage, overlays
 - Decal faces are found from the game material data (MeshDecal/DECAL). Damage-internal and glow materials are never kept. Decal-tagged hull faces are kept only where nothing lies within 3 mm under them (fixes the F7A Mk2 hull losing its skin).

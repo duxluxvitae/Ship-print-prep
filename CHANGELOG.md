@@ -40,7 +40,7 @@
 - "Export Bambu Project" now adds a small hidden maker's mark on a flat face of the ship's own underside: two side-by-side squares (6 mm each by default, shrinking to fit) where the bottom lines run at 45 and 135 degrees, so it shows as a tiny herringbone patch in the sheen.
 - The mark is flush and prints in the same filament. It is only a slicer setting on two modifier volumes, so the ship's mesh is unchanged.
 - It is never placed on top: if the ship is printed upside down, or the underside has no flat face big enough, the mark is left out and the export says so.
-- Turn it off or change its size under step 11 ("Maker's mark"). Plain STL exports have no mark.
+- Plain STL exports have no mark.
 
 ## Tested ships
 Tested on 21 ships during December 2026. The final checks of this release were on the Polaris, Guardian, Razor and Sabre: 0 bad edges, no crashes, and the same mesh as the previous build on the Guardian, Razor and Sabre.

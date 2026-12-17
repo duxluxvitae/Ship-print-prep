@@ -10315,6 +10315,27 @@ class SPP_OT_export_bambu_project(bpy.types.Operator):
         return _finish(self, context, msg)
 
 
+# Some settings are hidden; a key combination over the 3D View shows or
+# hides them for this Blender session.
+_MARK_OPTIONS_SHOWN = False
+_addon_keymaps = []
+
+
+class SPP_OT_toggle_mark_options(bpy.types.Operator):
+    bl_idname = "spp.toggle_mark_options"
+    bl_label = "Ship Print Prep: more options"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context):
+        global _MARK_OPTIONS_SHOWN
+        _MARK_OPTIONS_SHOWN = not _MARK_OPTIONS_SHOWN
+        for win in context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type == "VIEW_3D":
+                    area.tag_redraw()
+        return {"FINISHED"}
+
+
 class SPP_OT_import_bambu_position(bpy.types.Operator):
     bl_idname = "spp.import_bambu_position"
     bl_label = "Import from Bambu Project"
@@ -10948,10 +10969,11 @@ class SPP_PT_panel(bpy.types.Panel):
         row = box.row()
         row.prop(p, "slicer_arachne")
         box.prop(p, "slicer_close_seams_mm")
-        row = box.row()
-        row.prop(p, "stamp_on")
-        if p.stamp_on:
-            row.prop(p, "stamp_size_mm")
+        if _MARK_OPTIONS_SHOWN:
+            row = box.row()
+            row.prop(p, "stamp_on")
+            if p.stamp_on:
+                row.prop(p, "stamp_size_mm")
         _draw_print_position(box, p)
         box.prop(p, "slicer_tol_mm")
         tgt = check_target(context)
@@ -10988,7 +11010,7 @@ classes = (
     SPP_OT_find_seal7, SPP_OT_find_seal8, SPP_OT_use_recommended_size, SPP_OT_find_res7,
     SPP_OT_find_reduce7, SPP_OT_auto7, SPP_OT_install_manifold,
     SPP_OT_check, SPP_OT_slice_check, SPP_OT_slice_file_check,
-    SPP_OT_export_bambu_project,
+    SPP_OT_export_bambu_project, SPP_OT_toggle_mark_options,
     SPP_OT_import_bambu_position,
     SPP_OT_reset_print_position, SPP_OT_toggle_view, SPP_OT_heatmap_off, SPP_OT_colors, SPP_OT_scan_colors,
     SPP_OT_export_obj, SPP_OT_export,
@@ -11008,6 +11030,12 @@ def register():
             _guard_execute(c)
         bpy.utils.register_class(c)
     bpy.types.Scene.spp = bpy.props.PointerProperty(type=SPP_Props)
+    kc = bpy.context.window_manager.keyconfigs.addon
+    if kc is not None:
+        km = kc.keymaps.new(name="3D View", space_type="VIEW_3D")
+        kmi = km.keymap_items.new("spp.toggle_mark_options", "M", "PRESS",
+                                  ctrl=True, alt=True, shift=True)
+        _addon_keymaps.append((km, kmi))
 
 
 def unregister():
@@ -11017,6 +11045,12 @@ def unregister():
             remove_print_preview()
     except Exception:
         pass
+    for km, kmi in _addon_keymaps:
+        try:
+            km.keymap_items.remove(kmi)
+        except Exception:
+            pass
+    _addon_keymaps.clear()
     del bpy.types.Scene.spp
     for c in reversed(classes):
         bpy.utils.unregister_class(c)

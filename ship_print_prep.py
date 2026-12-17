@@ -60,7 +60,7 @@
 bl_info = {
     "name": "Ship Print Prep",
     "author": "Jack Burton + Claude",
-    "version": (0, 11, 21),
+    "version": (0, 12, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Ship Prep",
     "description": "Clean StarBreaker ship imports and prepare them for 3D printing",
@@ -68,6 +68,7 @@ bl_info = {
 }
 
 import json
+import os
 import re
 import time
 
@@ -157,6 +158,22 @@ class SPP_Props(bpy.types.PropertyGroup):
         description="Collection holding the untouched StarBreaker import")
     work: bpy.props.PointerProperty(
         name="Working collection", type=bpy.types.Collection)
+    ui_mode: bpy.props.EnumProperty(
+        name="Mode",
+        items=[("SIMPLE", "Simple", "One button runs steps 1-6 and the "
+                "model step you pick. Most settings are hidden and keep "
+                "their current values"),
+               ("ADVANCED", "Advanced", "Every step and setting")],
+        default="SIMPLE")
+    simple_route: bpy.props.EnumProperty(
+        name="Model",
+        description="Which model Simple mode builds after steps 1-6",
+        items=[("MANIFOLD", "7. Detailed model",
+                "Step 7, Manifold: keeps the game surface detail"),
+               ("BUILD", "8. Printable model",
+                "Step 8, Printable model: rebuilt for your printer and "
+                "nozzle, solid or hollow")],
+        default="MANIFOLD", update=lambda self, ctx: _simple_route_changed(self))
 
     do_prepare: bpy.props.BoolProperty(name="", default=True)
     do_empties: bpy.props.BoolProperty(name="", default=True)
@@ -172,6 +189,12 @@ class SPP_Props(bpy.types.PropertyGroup):
                     "the ship, and keep the gear in the print. For ships with "
                     "no gear bay doors, where the gear feet seal the hull. "
                     "Untick to remove the landing gear instead")
+    drop_shut_in_gear: bpy.props.BoolProperty(
+        name="Leave out gear behind closed doors", default=True,
+        description="Landing gear Up: gear parts that end up shut in inside "
+                    "the body behind closed gear doors are left out of the "
+                    "print (nobody can see them). The doors stay. Gear that "
+                    "still shows is kept")
     gear_pose: bpy.props.EnumProperty(
         name="Landing gear",
         description="How the landing gear goes into the print. Each gear leg "
@@ -184,6 +207,17 @@ class SPP_Props(bpy.types.PropertyGroup):
                 "ship stands on its gear"),
                ("OFF", "Leave out", "Remove the landing gear")],
         default="UP")
+    ship_pose_clip: bpy.props.StringProperty(
+        name="Ship pose", default="",
+        description="A whole-ship animation exported by StarBreaker to "
+                    "freeze the ship in before it is copied, for ships with "
+                    "more than one mode (Hull A: 'Cargo Deploy', last frame = "
+                    "cargo spine extended). Empty = as imported")
+    ship_pose_frame: bpy.props.EnumProperty(
+        name="Frame",
+        items=[("snap_last", "Last frame", "The pose at the end of the clip"),
+               ("snap_first", "First frame", "The pose at the start of the clip")],
+        default="snap_last")
 
     remove_ladders: bpy.props.BoolProperty(
         name="Remove ladders", default=True,
@@ -244,8 +278,57 @@ class SPP_Props(bpy.types.PropertyGroup):
                     "print, for parts a ship's export brings in wrong (the "
                     "Gladius retro thrusters stick out of the nose: "
                     "Gladius_Thruster_Retro). Empty = none. Saved with the ship")
+    keep_re: bpy.props.StringProperty(
+        name="Always keep (names)", default="",
+        description="Objects whose name matches this rule are always kept, "
+                    "whatever their asset path says (Valkyrie outer doors "
+                    "come from the interior folder). Empty = none. Saved with the ship")
+    gear_out_re: bpy.props.StringProperty(
+        name="Gear to leave out (names)", default="",
+        description="Objects whose name matches this rule go to 'Removed - "
+                    "Landing gear' (gear parts no stow pose puts away: Talon "
+                    "struts, F7A Mk2 rear legs). Empty = none. Saved with the ship")
+    part_transforms: bpy.props.StringProperty(
+        name="Part moves", default="",
+        description="JSON {source object name: 4x4 world move, or {\"world\": 4x4} "
+                    "for a hand-placed position} applied in step 4, for gear parts the "
+                    "animation leaves in the wrong place (Gladiator wing "
+                    "feet). Empty = none. Saved with the ship")
     decal_mat_re: bpy.props.StringProperty(
-        name="Decal material", default=r"(decal|pom|emblem|rtt_|graphic|stencil)")
+        name="Decal material", default=r"(decal|emblem|rtt_|graphic|stencil)",
+        description="Faces with a material whose name matches this rule are "
+                    "always removed in step 5")
+    decal_check_re: bpy.props.StringProperty(
+        name="Decal if on top", default=r"pom",
+        description="Faces with a material whose name matches this rule are "
+                    "removed only where other surface lies just under them. "
+                    "Some ships use these materials for real hull skin (ANVL "
+                    "Hornet F7A Mk2: pom_detail), which is kept. Empty = off")
+    use_material_data: bpy.props.BoolProperty(
+        name="Use game material data", default=True,
+        description="Read each material's StarBreaker .materials.json (in "
+                    "the export's Data folder) and let the game decide: "
+                    "decal shader or DECAL flag = decal, damage-internals "
+                    "texture or glow sheet = removed where tagged, anything "
+                    "else = real skin, even when tagged as a decal. "
+                    "Materials without data use the name rules below")
+    sb_data_dir: bpy.props.StringProperty(
+        name="Export Data folder", default="", subtype="DIR_PATH",
+        description="StarBreaker export 'Data' folder. Empty = found "
+                    "automatically next to the Packages folder of the open "
+                    "scene.blend")
+    decal_nokeep_re: bpy.props.StringProperty(
+        name="Never keep as skin", default=r"(intern|flame|glow)",
+        description="Checked decal faces (pom or decal-tagged) with a "
+                    "material matching this rule are removed even with "
+                    "nothing under them: internal cap sheets (MISC Razor "
+                    "pom_internal) and engine flame/glow effect sheets. "
+                    "Empty = off")
+    decal_under_mm: bpy.props.FloatProperty(
+        name="On top within (mm)", default=3.0, min=0.1, max=50.0,
+        precision=1,
+        description="How far under a 'Decal if on top' face other surface may "
+                    "lie for the face to count as a decal, at ship scale")
 
     weapon_asset_re: bpy.props.StringProperty(
         name="Weapon asset",
@@ -332,7 +415,7 @@ class SPP_Props(bpy.types.PropertyGroup):
     color_groups: bpy.props.CollectionProperty(type=SPP_ColorGroup)
     filaments: bpy.props.CollectionProperty(type=SPP_Filament)
     manifold_res: bpy.props.IntProperty(
-        name="Resolution", default=1500, min=300, max=4000,
+        name="Resolution", default=550, min=300, max=4000,
         description="Number of voxels (little cubes) along the ship's longest "
                     "side. Remesh: this IS the detail of the whole model; "
                     "higher is sharper but slower and heavier. Original "
@@ -343,7 +426,7 @@ class SPP_Props(bpy.types.PropertyGroup):
                     "be thickened. 'Find Minimum Resolution' picks the "
                     "lowest value that still works")
     manifold_seal_mm: bpy.props.FloatProperty(
-        name="Seal gaps up to (mm, ship scale)", default=125.0, min=0.0, max=2000.0,
+        name="Seal gaps up to (mm, ship scale)", default=0.0, min=0.0, max=2000.0,
         description="Gaps and openings narrower than this on the real-size "
                     "ship are bridged over, so the inside of the hull can be "
                     "filled solid. Too low: the fill leaks out through a gap "
@@ -369,7 +452,8 @@ class SPP_Props(bpy.types.PropertyGroup):
                 "are, open skins get a back face, and a hidden voxel core "
                 "fills the inside. Sharpest result; the voxels only show at "
                 "the bottom of sealed gaps")],
-        default="VOXEL")
+        default="ORIGINAL",
+        update=lambda self, ctx: _method_changed(self))
     orig_union: bpy.props.BoolProperty(
         name="Union into one solid (experimental)", default=False,
         description="Off: the model is closed shells that overlap, which "
@@ -379,11 +463,16 @@ class SPP_Props(bpy.types.PropertyGroup):
                     "so save the file first")
 
     auto7_on_build: bpy.props.BoolProperty(
-        name="Auto-tune before building", default=False,
+        name="Auto-tune before building", default=True,
         description="When 7. Make Manifold runs, first search for the "
                     "minimum seal and minimum resolution (and the best "
                     "Reduce faces angle when that is used), keep them, then "
                     "build. Adds the search time to every build")
+    auto7_max_min: bpy.props.IntProperty(
+        name="Auto-tune time limit (min)", default=20, min=0, max=600,
+        description="Stop the seal/resolution search after this many "
+                    "minutes and keep the safest values found so far (the "
+                    "finer resolution and the wider seal). 0 = no limit")
     orig_fuse: bpy.props.BoolProperty(
         name="Fuse into one solid (exact colours)", default=True,
         description="Fuse all the closed parts into one solid with the "
@@ -477,7 +566,7 @@ class SPP_Props(bpy.types.PropertyGroup):
                     "print. 0 = half the step 8 detail size (0.1 mm for a "
                     "0.4 mm nozzle), which does not show on the print")
     orig_reduce: bpy.props.BoolProperty(
-        name="Reduce faces (flat areas only)", default=False,
+        name="Reduce faces (flat areas only)", default=True,
         description="Merge faces that lie in the same plane into big faces. "
                     "No point is moved and edges keep their angle, so detail "
                     "is unchanged; only the triangles inside flat areas go")
@@ -500,8 +589,10 @@ class SPP_Props(bpy.types.PropertyGroup):
                 "Every surface moves outward by half the minimum wall. "
                 "Fast, but softens and fattens all detail"),
                ("NONE", "None",
-                "Thinnest possible skin (two voxels). Not printable")],
-        default="THIN")
+                "Thinnest possible skin (two voxels). Not printable "
+                "with Remesh. Original geometry: the right choice, the "
+                "game faces are thickened by 'Grow thin fins to' instead")],
+        default="NONE")
 
     slicer_path: bpy.props.StringProperty(
         name="Bambu Studio", subtype="FILE_PATH", default="",
@@ -528,6 +619,18 @@ class SPP_Props(bpy.types.PropertyGroup):
                     "grooves. Wider panel lines stay. Bambu's own default "
                     "closes only 0.1 mm. The slicer check uses it too. 0 = "
                     "Bambu's default")
+    stamp_on: bpy.props.BoolProperty(
+        name="Maker's mark", default=True,
+        description="Exported Bambu projects get a small hidden mark on a flat "
+                    "face of the ship's underside: two squares where the lines "
+                    "run another way (a herringbone patch), flush and in the "
+                    "same filament, so it shows only as a change in the sheen. "
+                    "Left out if the underside has no flat face big enough")
+    stamp_size_mm: bpy.props.FloatProperty(
+        name="Mark size (mm)", default=6.0, min=3.0, max=20.0, precision=1,
+        description="Size of each square of the maker's mark (the mark is "
+                    "twice as long). Made smaller (down to half) if there is "
+                    "no room")
     slicer_arachne: bpy.props.BoolProperty(
         name="Arachne walls", default=True,
         description="Slice with the Arachne wall generator (prints thinner "
@@ -563,6 +666,16 @@ class SPP_Props(bpy.types.PropertyGroup):
 
     show_rules: bpy.props.BoolProperty(name="Rules", default=False)
     last_report: bpy.props.StringProperty(name="Last report", default="")
+    error_pending: bpy.props.BoolProperty(name="", default=False)
+    ask_before_long: bpy.props.BoolProperty(
+        name="Ask before long steps", default=True,
+        description="Before step 7, step 8, Auto Settings and the one-button "
+                    "run: show the memory estimate and offer to save the "
+                    "file first")
+    save_before_long: bpy.props.BoolProperty(
+        name="Save the file first", default=True,
+        description="Save the .blend before the step starts, so an out of "
+                    "memory crash does not lose your work")
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +978,23 @@ def _gear_pose(p):
     return "UP" if getattr(p, "stow_gear", True) else "OFF"
 
 
+GEAR_POSE_FAR = 0.10    # a gear pose that moves other parts more than this x ship length is not a stow pose
+GEAR_POSE_MOVED = 0.01  # m: other parts moved more than this go with the pose (gear doors)
+
+
+def _bbox_world(context, objs):
+    """World bounding-box corners (8 x 3) of each object, as evaluated."""
+    context.view_layer.update()
+    dg = context.evaluated_depsgraph_get()
+    out = {}
+    for o in objs:
+        ev = o.evaluated_get(dg)
+        M = np.array(ev.matrix_world)
+        C = np.array([c[:] for c in ev.bound_box])
+        out[o] = C @ M[:3, :3].T + M[:3, 3]
+    return out
+
+
 def stow_gear_begin(context, src, p):
     """Pose the source import with its landing gear stowed.
 
@@ -890,9 +1020,19 @@ def stow_gear_begin(context, src, p):
     applied = []                    # (root, key, mode) in the order applied
     saved = []                      # (root, modes before we touched anything)
 
+    ship_clip = (getattr(p, "ship_pose_clip", "") or "").strip()
+
     def set_pose(root, keys, chosen):
         for k in keys:
             po.apply_animation_mode_to_package_root(context, root, k, "none")
+        if ship_clip:
+            # keep the whole-ship pose (Hull A cargo: the rear gear hangs
+            # under the tail, which the pose moves 6 m back)
+            try:
+                po.apply_animation_mode_to_package_root(
+                    context, root, ship_clip, p.ship_pose_frame)
+            except Exception:   # noqa: BLE001 - clip not on this root
+                pass
         for k, m in chosen:
             po.apply_animation_mode_to_package_root(context, root, k, m)
 
@@ -905,6 +1045,8 @@ def stow_gear_begin(context, src, p):
     for o in gear:
         legs.setdefault(str(o.get("starbreaker_mesh_asset", "")), []).append(o)
     names = []
+    n_with = [0]
+    skipped = []
     baked = {}                      # mesh object -> (posed mesh data, world matrix)
     mirrored = []                   # (mirrored mesh in world space, object it copies)
     try:
@@ -918,8 +1060,35 @@ def stow_gear_begin(context, src, p):
             cands = [None] + [(k, m) for k in keys for m in ("snap_first", "snap_last")]
             sign = -1.0 if _gear_pose(p) == "DOWN" else 1.0
             best = {}
+            # parts that are not gear but that a gear clip moves too: gear
+            # doors go with the pose (Razor bay doors), but a clip that
+            # swings whole wings or the hull's own legs is not a stow pose
+            # (Talon "deploy": wings up to 32 m, lopsided; v0.11.24)
+            gear_set = set(gear)
+            others = [o for o in src.all_objects if o.type == "MESH"
+                      and len(o.data.polygons) and o not in gear_set]
+            set_pose(root, keys, [])
+            base_bb = _bbox_world(context, others)
+            allc = np.concatenate([base_bb[o] for o in others]) if others else np.zeros((1, 3))
+            ship_len = float(np.ptp(allc, axis=0).max()) or 1.0
+            moves_with = {}
+            doors_open = {}
+            skipped = []
             for cand in cands:
                 set_pose(root, keys, [cand] if cand else [])
+                if cand is not None and others:
+                    bb = _bbox_world(context, others)
+                    mv = {o: float(np.abs(bb[o] - base_bb[o]).max()) for o in others}
+                    far = max(mv.values())
+                    if far > GEAR_POSE_FAR * ship_len:
+                        skipped.append(cand)
+                        continue
+                    # a door only goes with the pose when the pose doesn't swing it
+                    # down (open): Gladius 24m belly doors opened and the shut-in gear
+                    # was kept (regression vs 24l)
+                    moved_ = [o for o, d in mv.items() if d > GEAR_POSE_MOVED]
+                    moves_with[cand] = [o for o in moved_ if bb[o][:, 2].mean() >= base_bb[o][:, 2].mean() - GEAR_POSE_MOVED]
+                    doors_open[cand] = [o for o in moved_ if o not in moves_with[cand]]
                 for leg, objs in legs.items():
                     h = _gear_height(context, objs)
                     h = h * sign            # gear down: the lowest pose wins
@@ -929,7 +1098,8 @@ def stow_gear_begin(context, src, p):
             # bake the pose only (armature), not the other modifiers: steps
             # 5-6 still apply or remove those on the copies
             mod_state = []
-            for objs in legs.values():
+            door_objs = {o for c_ in moves_with.values() for o in c_}
+            for objs in list(legs.values()) + [list(door_objs)]:
                 for o in objs:
                     for md in o.modifiers:
                         if md.type != "ARMATURE" and md.show_viewport:
@@ -952,6 +1122,14 @@ def stow_gear_begin(context, src, p):
             for cand in {c for _h, c in best.values()}:
                 set_pose(root, keys, [cand] if cand else [])
                 dg.update()
+                for o in moves_with.get(cand, []) if cand is not None else []:
+                    if o in baked:
+                        continue
+                    me = bpy.data.meshes.new_from_object(
+                        o.evaluated_get(dg), preserve_all_data_layers=True,
+                        depsgraph=dg)
+                    baked[o] = (me, o.matrix_world.copy())
+                    n_with[0] += 1
                 for leg, (_h, c) in best.items():
                     if c != cand:
                         continue
@@ -969,6 +1147,14 @@ def stow_gear_begin(context, src, p):
             for md in mod_state:
                 md.show_viewport = True
             set_pose(root, keys, [])
+            if skipped:
+                names.append(f"{len(skipped)} gear poses not used because they "
+                             "also move large parts of the ship")
+            if n_with[0]:
+                names.append(f"{n_with[0]} other parts (gear doors) posed with the gear")
+            n_open = len({o for (_h, c) in best.values() if c is not None for o in doors_open.get(c, [])})
+            if n_open:
+                names.append(f"{n_open} gear doors left as imported (the pose opens them)")
             if sign > 0:
                 left = _drop_unanimated(legs, best, rest, baked)
                 if left:
@@ -1012,6 +1198,183 @@ def stow_gear_end(context, state):
     context.view_layer.update()
 
 
+
+# ---------------------------------------------------------------------------
+# Step 1 (optional) - whole-ship pose (ships with more than one mode)
+# ---------------------------------------------------------------------------
+
+_POSE_ITEMS = []        # keeps the enum strings alive for Blender
+
+
+def ship_pose_items(context, src):
+    """(key, label) of the StarBreaker clips of the source ship that are
+    not landing gear, seats, cockpit or weapon clips."""
+    po = _starbreaker_ops()
+    if po is None or src is None:
+        return []
+    out = []
+    for root in [o for o in src.all_objects if o.get("starbreaker_package_root")]:
+        try:
+            pkg = po._load_package_from_root(root)
+            for k, label in po.available_package_animation_items(pkg):
+                s = re.sub(r"[^a-z]", "", (k + label).lower())
+                if re.search(r"landinggear|seat|cockpit|dashboard|recoil|flare", s):
+                    continue
+                if (k, label) not in out:
+                    out.append((k, label))
+        except Exception as e:      # noqa: BLE001
+            print("Ship Print Prep: ship poses:", e)
+    return out
+
+
+def ship_pose_begin(context, src, p):
+    """Freeze the whole source import in the chosen ship pose (Hull A cargo
+    extended). Returns (state, message); state goes to ship_pose_end and
+    holds the baked meshes and world matrices of every mesh the pose moves."""
+    clip = (p.ship_pose_clip or "").strip()
+    if not clip:
+        return None, ""
+    po = _starbreaker_ops()
+    if po is None:
+        return None, "ship pose not used (StarBreaker add-on not found)"
+    roots = [o for o in src.all_objects if o.get("starbreaker_package_root")]
+    meshes = [o for o in src.all_objects if o.type == "MESH" and len(o.data.polygons)]
+    saved, baked, used = [], {}, False
+    try:
+        for root in roots:
+            keys = [k for k, _l in po.available_package_animation_items(
+                po._load_package_from_root(root))]
+            if clip not in keys:
+                continue
+            saved.append((root, dict(po.package_animation_mode_map(root)), clip))
+            po.apply_animation_mode_to_package_root(context, root, clip, "none")
+            context.view_layer.update()
+            rest = {o: o.matrix_world.copy() for o in meshes}
+            po.apply_animation_mode_to_package_root(context, root, clip, p.ship_pose_frame)
+            used = True
+        if not used:
+            return None, f"ship pose '{clip}' not found in this ship's animations"
+        context.view_layer.update()
+        dg = context.evaluated_depsgraph_get()
+        for o in meshes:
+            arm = any(md.type == "ARMATURE" for md in o.modifiers)
+            mw = o.matrix_world.copy()
+            moved = any(abs(a - b) > 1e-6 for ra, rb in zip(mw, rest[o])
+                        for a, b in zip(ra, rb))
+            if not (arm or moved):
+                continue
+            me = None
+            if arm:
+                off = [md for md in o.modifiers
+                       if md.type != "ARMATURE" and md.show_viewport]
+                for md in off:
+                    md.show_viewport = False
+                dg.update()
+                me = bpy.data.meshes.new_from_object(
+                    o.evaluated_get(dg), preserve_all_data_layers=True, depsgraph=dg)
+                for md in off:
+                    md.show_viewport = True
+            baked[o] = (me, mw)
+    except Exception as e:      # noqa: BLE001 - never break step 1
+        for me, _mw in baked.values():
+            if me is not None:
+                bpy.data.meshes.remove(me)
+        ship_pose_end(context, (po, saved, {}))
+        return None, f"ship pose not used (StarBreaker animation error: {e})"
+    frame = "last" if p.ship_pose_frame == "snap_last" else "first"
+    return (po, saved, baked), (f"ship pose '{clip}' {frame} frame "
+                                f"({len(baked)} parts moved)")
+
+
+def ship_pose_apply(state, mapping):
+    """Give the copies the baked ship pose (meshes deformed by bones get the
+    posed mesh, moved parts their posed place, unparented)."""
+    if state is None:
+        return
+    for o, (me, mw) in state[2].items():
+        c = mapping.get(o)
+        if c is None:
+            if me is not None:
+                bpy.data.meshes.remove(me)
+            continue
+        if me is not None:
+            old = c.data
+            c.data = me
+            if old.users == 0:
+                bpy.data.meshes.remove(old)
+            for md in [m for m in c.modifiers if m.type == "ARMATURE"]:
+                c.modifiers.remove(md)
+        c.parent = None
+        c.matrix_world = mw
+
+
+def ship_pose_end(context, state):
+    """Put the import back in the ship pose it had before."""
+    po, saved = state[0], state[1]
+    for root, modes, clip in saved:
+        try:
+            po.apply_animation_mode_to_package_root(context, root, clip, "none")
+            m = modes.get(clip, "none")
+            if m in ("snap_first", "snap_last"):
+                po.apply_animation_mode_to_package_root(context, root, clip, m)
+        except Exception as e:      # noqa: BLE001
+            print("Ship Print Prep: could not restore the ship pose:", e)
+    context.view_layer.update()
+
+
+CARGO_DEPLOY_RE = r"cargo.?deploy(?!ed)"   # Hull A-E: the clip that extends the spine
+
+
+class SPP_OT_cargo_pose(bpy.types.Operator):
+    bl_idname = "spp.cargo_pose"
+    bl_label = "Cargo Extended"
+    bl_description = ("Hull series and other cargo ships: pick the ship's "
+                      "own cargo deploy animation at its last frame (cargo "
+                      "spine extended)")
+
+    def execute(self, context):
+        p = context.scene.spp
+        items = ship_pose_items(context, p.source)
+        hit = [k for k, label in items
+               if re.search(CARGO_DEPLOY_RE, (k + " " + label).lower())]
+        if not hit:
+            self.report({"WARNING"}, "This ship has no cargo deploy animation")
+            return {"CANCELLED"}
+        p.ship_pose_clip = hit[0]
+        p.ship_pose_frame = "snap_last"
+        self.report({"INFO"}, f"Ship pose: {hit[0]}, last frame")
+        return {"FINISHED"}
+
+
+class SPP_OT_pick_ship_pose(bpy.types.Operator):
+    bl_idname = "spp.pick_ship_pose"
+    bl_label = "Pick Ship Pose"
+    bl_description = ("Pick one of the ship's own animations (not landing "
+                      "gear) to freeze the ship in, for ships with more than "
+                      "one mode")
+    bl_property = "clip"
+
+    def _items(self, context):
+        global _POSE_ITEMS
+        p = context.scene.spp
+        _POSE_ITEMS = [("", "As imported", "No ship pose")] + [
+            (k, f"{label} ({k})", k) for k, label in ship_pose_items(context, p.source)]
+        return _POSE_ITEMS
+
+    clip: bpy.props.EnumProperty(name="Ship pose", items=_items)
+
+    def invoke(self, context, event):
+        if context.scene.spp.source is None:
+            self.report({"ERROR"}, "Pick the source collection first")
+            return {"CANCELLED"}
+        context.window_manager.invoke_search_popup(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        context.scene.spp.ship_pose_clip = self.clip
+        return {"FINISHED"}
+
+
 # ---------------------------------------------------------------------------
 # Step 1 - working copy + metadata
 # ---------------------------------------------------------------------------
@@ -1029,6 +1392,7 @@ def step_prepare(context):
     p.work = work
     stage = cat_collection(work, "STAGE")
 
+    pose_state, pose_msg = ship_pose_begin(context, src, p)
     stow_state, stow_msg = (stow_gear_begin(context, src, p)
                             if _gear_pose(p) in ("UP", "DOWN") else (None, ""))
     vl = context.view_layer
@@ -1064,6 +1428,7 @@ def step_prepare(context):
     for o, c in mapping.items():
         if o.parent in mapping:
             c.parent = mapping[o.parent]
+    ship_pose_apply(pose_state, mapping)
     baked = stow_state[2] if stow_state is not None and len(stow_state) > 2 else {}
     mirrored = stow_state[3] if stow_state is not None and len(stow_state) > 3 else []
     if baked:
@@ -1108,8 +1473,12 @@ def step_prepare(context):
     if stow_state is not None:
         # The copies hold the stowed pose; put the import back as it was.
         stow_gear_end(context, stow_state)
+    if pose_state is not None:
+        ship_pose_end(context, pose_state)
     vl.update()
     msg = f"Working copy: {len(mapping)} objects ({n_mesh} meshes) in '{work.name}'"
+    if pose_msg:
+        msg += ", " + pose_msg
     return msg + (", " + stow_msg if stow_msg else "")
 
 
@@ -1166,6 +1535,10 @@ def classify_object(o, rx, p):
     mats = used_material_names(me)
     if rx.get("leave_out") is not None and rx["leave_out"].search(name):
         return "NAMED", "leave-out name"
+    if rx.get("gear_out") is not None and rx["gear_out"].search(name):
+        return "GEAR", "gear leave-out name"
+    if rx.get("keep") is not None and rx["keep"].search(name):
+        return "KEEP", "always-keep name"
     if rx["gear"].search(asset):
         if o.get(GEAR_STOWED_PROP):
             return "KEEP", "stowed landing gear"
@@ -1194,13 +1567,132 @@ def classify_object(o, rx, p):
         return "WEAPON", "weapon asset"
     if rx["ladder"].search(name):
         return "LADDER", "ladder name"
-    if rx["bay"].search(name):
+    if rx["bay"].search(name) and not re.search(GEAR_DOOR_RE, name, re.I):
+        # a bay's doors close it over the stowed gear (AEGS Eclipse:
+        # front_gearbay_door_*), so they are hull, not bay interior
         return "BAY", "bay interior name"
     return "KEEP", ""
 
 
+GEAR_DOOR_RE = r"door|hatch|cover|flap"
+GEAR_HIDDEN_VIS = 0.05     # a stowed gear leg seen less than this (area weighted) is dropped
+GEAR_RAYS = 9              # rays per sample point (normal + 8 around it)
+
+
+def _seen_share(o, tree, n_pts=400, seed=5):
+    """Share of sample points on 'o' (area weighted) from which a ray gets
+    out to open space without hitting anything in 'tree'."""
+    from mathutils import Vector
+    me = o.data
+    nf = len(me.polygons)
+    if nf == 0:
+        return 0.0
+    mw = o.matrix_world
+    nm = mw.to_3x3().inverted().transposed()
+    area = np.empty(nf); me.polygons.foreach_get("area", area)
+    if area.sum() <= 0:
+        return 0.0
+    rng = np.random.default_rng(seed)
+    pick = rng.choice(nf, size=min(n_pts, nf * 3), replace=True, p=area / area.sum())
+    dirs = rng.normal(size=(GEAR_RAYS, 3))
+    seen = 0
+    for i in pick.tolist():
+        f = me.polygons[i]
+        c = mw @ f.center
+        nrm = (nm @ f.normal).normalized()
+        out = False
+        for k in range(GEAR_RAYS):
+            d = nrm if k == 0 else (nrm + Vector(dirs[k].tolist()).normalized() * 0.9).normalized()
+            if d.dot(nrm) <= 0.05:
+                continue
+            if tree.ray_cast(c + d * 1e-4, d, 1e6)[0] is None:
+                out = True
+                break
+        seen += out
+    return seen / len(pick)
+
+
+def drop_hidden_gear(context, work, p):
+    """Gear up: stowed gear parts that end up shut in behind closed gear
+    doors inside the body are left out of the print (Chris, 30 Nov 2026).
+    The doors themselves stay. A part counts as shut in when almost no ray
+    from its surface reaches open space past the kept parts. Gear without
+    doors, or that does not fit inside, stays visible and is kept."""
+    from mathutils.bvhtree import BVHTree
+    keep = cat_meshes(work, ["KEEP", "WEAPON"])
+    gear_rx = re.compile(p.gear_asset_re, re.I)
+    gear = [o for o in keep if o.get(GEAR_STOWED_PROP)
+            and gear_rx.search(str(o.get("starbreaker_mesh_asset", "")))]
+    if not gear:
+        return []
+    door_re = re.compile(GEAR_DOOR_RE, re.I)
+    V, P, off = [], [], 0
+    for o in keep:
+        me = o.data
+        mw = o.matrix_world
+        V.extend([mw @ v.co for v in me.vertices])
+        P.extend([[i + off for i in f.vertices] for f in me.polygons])
+        off += len(me.vertices)
+    tree = BVHTree.FromPolygons(V, P)
+    # decide per gear leg (one gear asset): a leg whose surface is almost
+    # all shut in goes as a whole, so no lone piston is left floating in
+    # the bay; a leg that still shows stays whole (Cutlass)
+    legs = {}
+    for o in gear:
+        name = str(o.get("spp_src", o.name)) + " " + str(o.get("starbreaker_mesh_asset", ""))
+        if door_re.search(name):
+            continue
+        share = _seen_share(o, tree)
+        o["spp_gear_seen"] = round(share, 4)
+        a = np.empty(len(o.data.polygons)); o.data.polygons.foreach_get("area", a)
+        area = float(a.sum()) * abs(o.matrix_world.determinant()) ** (2.0 / 3.0)
+        legs.setdefault(str(o.get("starbreaker_mesh_asset", "")), []).append((o, share, area))
+    dropped = []
+    for leg, parts in legs.items():
+        tot = sum(ar for _o, _s, ar in parts) or 1.0
+        seen = sum(sh * ar for _o, sh, ar in parts) / tot
+        for o, _sh, _ar in parts:
+            o["spp_gear_leg_seen"] = round(seen, 4)
+        if seen < GEAR_HIDDEN_VIS:
+            for o, _sh, _ar in parts:
+                o["spp_category"] = "GEAR"
+                o["spp_reason"] = "stowed gear shut in behind its doors"
+                move_to(o, work, "GEAR")
+                dropped.append(o.name)
+    return dropped
+
+
+def _apply_part_transforms(work, p):
+    """Move named parts by the hand-made world matrices in p.part_transforms
+    (Chris placed the Gladiator wing feet by hand, 16 Dec 2026). Each part
+    is moved once: the object remembers it was done."""
+    txt = (getattr(p, "part_transforms", "") or "").strip()
+    if not txt:
+        return 0
+    import json
+    try:
+        tr = json.loads(txt)
+    except Exception:       # noqa: BLE001
+        return 0
+    n = 0
+    for o in work.all_objects:
+        if o.type != "MESH" or o.get("spp_part_moved"):
+            continue
+        m = tr.get(str(o.get("spp_src", o.name)))
+        if not m:
+            continue
+        if isinstance(m, dict) and m.get("world"):
+            o.matrix_world = Matrix(m["world"])     # placed by hand: absolute
+        else:
+            o.matrix_world = Matrix(m) @ o.matrix_world   # move on top of the pose
+        o["spp_part_moved"] = True
+        n += 1
+    return n
+
+
 def step_sort(context, work):
     p = context.scene.spp
+    n_moved = _apply_part_transforms(work, p)
     rx = {
         "gear": re.compile(p.gear_asset_re, re.I),
         "int_asset": re.compile(p.internal_asset_re, re.I),
@@ -1215,6 +1707,10 @@ def step_sort(context, work):
         "turret_hp": re.compile(r"hardpoint_turret", re.I),
         "leave_out": (re.compile(p.leave_out_re, re.I)
                       if getattr(p, "leave_out_re", "").strip() else None),
+        "gear_out": (re.compile(p.gear_out_re, re.I)
+                     if getattr(p, "gear_out_re", "").strip() else None),
+        "keep": (re.compile(p.keep_re, re.I)
+                 if getattr(p, "keep_re", "").strip() else None),
     }
     counts = {}
     for o in cat_meshes(work, ["STAGE"]):
@@ -1223,6 +1719,12 @@ def step_sort(context, work):
         o["spp_reason"] = why
         move_to(o, work, cat)
         counts[cat] = counts.get(cat, 0) + 1
+    shut_in = []
+    if _gear_pose(p) == "UP" and getattr(p, "drop_shut_in_gear", True):
+        shut_in = drop_hidden_gear(context, work, p)
+        if shut_in:
+            counts["KEEP"] = counts.get("KEEP", 0) - len(shut_in)
+            counts["GEAR"] = counts.get("GEAR", 0) + len(shut_in)
     for cat in REMOVED_CATS:
         c = cat_collection(work, cat, create=False)
         if c and cat != "GEOM":
@@ -1233,7 +1735,13 @@ def step_sort(context, work):
             set_excluded(context, c, flag)
     parts = [f"{CATS[k].replace('Removed - ', '').replace('Optional - ', '')}: {v}"
              for k, v in sorted(counts.items())]
-    return "Sorted - " + ", ".join(parts)
+    msg = "Sorted - " + ", ".join(parts)
+    if shut_in:
+        msg += (f" | {len(shut_in)} stowed gear parts shut in behind their doors "
+                "left out")
+    if n_moved:
+        msg += f" | {n_moved} parts moved by this ship's part moves"
+    return msg
 
 
 # ---------------------------------------------------------------------------
@@ -1255,7 +1763,243 @@ def _vg_mask(o):
     return mask
 
 
-def _analyse_object(o, p, dec_re):
+def mat_short(name):
+    """The material's own name: the part after '_mtl_'. The part before it
+    is the game file that holds the material, and some ships keep all their
+    materials in a file named '..._decals' (MISC Razor: every hull material
+    is misc_razor_decals_mtl_*), which made step 5 remove the whole hull."""
+    i = name.lower().rfind("_mtl_")
+    return name[i + 5:] if i >= 0 else name
+
+
+# ---------------------------------------------------------------------------
+# Game material data (StarBreaker *.materials.json)
+# ---------------------------------------------------------------------------
+
+MATDATA_DAMAGE_RE = re.compile(r"damage_internals|damage_structure|int_structure",
+                               re.I)
+_matdata = {"dir": None, "index": None, "files": {}, "verdict": {}}
+
+
+def _matdata_dir(p):
+    """The export's Data folder: the setting, else walk up from the open
+    .blend (Packages/ship/<ship>/scene.blend -> <root>/Data)."""
+    if p.sb_data_dir.strip():
+        d = bpy.path.abspath(p.sb_data_dir)
+        return d if os.path.isdir(d) else None
+    if not bpy.data.filepath:
+        return None
+    d = os.path.dirname(bpy.data.filepath)
+    for _i in range(5):
+        cand = os.path.join(d, "Data")
+        if os.path.isdir(os.path.join(cand, "Objects")):
+            return cand
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    return None
+
+
+def _matdata_reset(p):
+    d = _matdata_dir(p)
+    if d != _matdata["dir"]:
+        _matdata.update(dir=d, index=None, files={}, verdict={})
+    if d and _matdata["index"] is None:
+        idx = {}
+        for root, _dirs, files in os.walk(d):
+            for f in files:
+                fl = f.lower()
+                if not fl.endswith(".materials.json"):
+                    continue
+                stem = fl[:-len(".materials.json")]
+                m = re.match(r"(.*)_tex(\d+)$", stem)
+                key, tex = (m.group(1), int(m.group(2))) if m else (stem, 0)
+                old = idx.get(key)
+                if old is None or tex < old[0]:
+                    idx[key] = (tex, os.path.join(root, f))
+        _matdata["index"] = {k: v[1] for k, v in idx.items()}
+    return d
+
+
+def _matdata_entry(name):
+    """The submaterial entry for a Blender material name
+    '<mtl stem>_mtl_<submaterial>_<NN>[.001]', or None."""
+    idx = _matdata["index"]
+    if not idx:
+        return None
+    n = re.sub(r"\.\d{3}$", "", name)
+    i = n.lower().rfind("_mtl_")
+    if i < 0:
+        return None
+    stem, sub = n[:i], re.sub(r"_\d+$", "", n[i + 5:])
+    path = idx.get(stem.lower())
+    if path is None:
+        return None
+    subs = _matdata["files"].get(path)
+    if subs is None:
+        subs = {}
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            for e in data.get("submaterials", []) or []:
+                nm = str(e.get("submaterial_name") or "").lower()
+                if nm and nm not in subs:
+                    subs[nm] = e
+        except (OSError, ValueError) as ex:
+            print(f"Ship Print Prep: could not read {path}: {ex}")
+        _matdata["files"][path] = subs
+    return subs.get(sub.lower())
+
+
+def _matdata_verdict(name):
+    """'decal' (always removed), 'nokeep' (removed where tagged or checked:
+    damaged-state insides and glow sheets), 'skin' (always kept) or None
+    (no data: the name rules decide)."""
+    v = _matdata["verdict"]
+    if name in v:
+        return v[name]
+    e = _matdata_entry(name)
+    res = None
+    if e is not None:
+        ff = e.get("decoded_feature_flags") or {}
+        tokens = [str(t).upper() for t in (ff.get("tokens") or [])]
+        tex = []
+        for key in ("direct_textures", "texture_slots"):
+            for t in e.get(key) or []:
+                if isinstance(t, dict):
+                    tex.append(str(t.get("source_path") or ""))
+                    tex.append(str(t.get("export_path") or ""))
+        shader = str(e.get("shader") or e.get("shader_family") or "")
+        if shader.lower() == "meshdecal" or ff.get("has_decal") \
+                or "DECAL" in tokens:
+            res = "decal"
+        elif MATDATA_DAMAGE_RE.search(" ".join(tex)):
+            res = "nokeep"
+        elif "ALPHAGLOW" in tokens:
+            res = "nokeep"
+        else:
+            res = "skin"
+    v[name] = res
+    return res
+
+
+def _slot_verdicts(o, p):
+    """Per material slot (+1 spare): forced decal, forced skin, never keep."""
+    n = len(o.data.materials)
+    fd, fk, fn = [False] * (n + 1), [False] * (n + 1), [False] * (n + 1)
+    if p.use_material_data and _matdata["index"]:
+        for i, m in enumerate(o.data.materials):
+            if m is None:
+                continue
+            v = _matdata_verdict(m.name)
+            fd[i] = v == "decal"
+            fk[i] = v == "skin"
+            fn[i] = v == "nokeep"
+    return fd, fk, fn
+
+
+def _decal_check_keep(objs, p, dec_re, chk_re):
+    """Faces whose material matches 'Decal if on top', and faces in the
+    StarBreaker decal tag group, but not 'Decal material', are decals only
+    where other surface lies just under them (a ray along the face's back
+    side hits an untagged non-decal face within decal_under_mm). The rest is
+    real skin and is kept: some exports tag the hull itself (ANVL Hornet F7A
+    Mk2: hull_metal and pom_detail are all in the decal group). Returns
+    {object name: face indices to keep} and the number of faces checked."""
+    use_chk = chk_re is not None and p.use_decal_material
+    nk_re = (re.compile(p.decal_nokeep_re, re.I)
+             if p.decal_nokeep_re.strip() else None)
+    use_vg = p.use_decal_group
+    if not (use_chk or use_vg):
+        return {}, 0
+    V, P, todo = [], [], []
+    vbase = 0
+    for o in objs:
+        me = o.data
+        npoly = len(me.polygons)
+        nv = len(me.vertices)
+        names = [mat_short(m.name) if m else "" for m in me.materials]
+        fd, fk, fn = _slot_verdicts(o, p)
+        dec = [(bool(n and dec_re is not None and dec_re.search(n)) or a)
+               and not b for n, a, b in zip(names, fd, fk)] + [False]
+        nk = [bool(n and nk_re is not None and nk_re.search(n)) or c
+              for n, c in zip(names, fn)] + [False]
+        chk = [bool(use_chk and n and not d and not b and chk_re.search(n))
+               for n, d, b in zip(names, dec, fk)] + [False]
+        skin = list(fk[:len(names)]) + [False]
+        mi = np.empty(npoly, dtype=np.int32)
+        me.polygons.foreach_get("material_index", mi)
+        mi = np.minimum(mi, len(dec) - 1)
+        is_dec = np.array(dec, dtype=bool)[mi]
+        if not p.use_decal_material:
+            is_dec[:] = False
+        is_chk = np.array(chk, dtype=bool)[mi]
+        is_nk = np.array(nk, dtype=bool)[mi]
+        is_skin = np.array(skin, dtype=bool)[mi]
+        co = np.empty(nv * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        M = np.array(o.matrix_world, dtype=np.float64)
+        w = co.reshape(-1, 3).astype(np.float64) @ M[:3, :3].T + M[:3, 3]
+        ls = np.empty(npoly, dtype=np.int32)
+        lt = np.empty(npoly, dtype=np.int32)
+        me.polygons.foreach_get("loop_start", ls)
+        me.polygons.foreach_get("loop_total", lt)
+        lv = np.empty(len(me.loops), dtype=np.int32)
+        me.loops.foreach_get("vertex_index", lv)
+        if use_vg and npoly:
+            vg = _vg_mask(o)
+            if vg.any():
+                is_chk |= (np.logical_and.reduceat(vg[lv], ls) & ~is_dec
+                           & ~is_skin)
+        lvl = (lv + vbase).tolist()
+        lsl, ltl = ls.tolist(), lt.tolist()
+        for f in np.nonzero(~is_dec & ~is_chk)[0].tolist():
+            P.append(lvl[lsl[f]:lsl[f] + ltl[f]])
+        V.extend(w.tolist())
+        vbase += nv
+        if is_chk.any():
+            # 'never keep' faces stay decals: out of the tree, not tested
+            fi = np.nonzero(is_chk & ~is_nk)[0]
+        if is_chk.any() and len(fi):
+            cen = np.empty(npoly * 3, dtype=np.float32)
+            nor = np.empty(npoly * 3, dtype=np.float32)
+            me.polygons.foreach_get("center", cen)
+            me.polygons.foreach_get("normal", nor)
+            cen = cen.reshape(-1, 3)[fi].astype(np.float64) @ M[:3, :3].T + M[:3, 3]
+            try:
+                N3 = np.linalg.inv(M[:3, :3]).T
+            except np.linalg.LinAlgError:
+                N3 = M[:3, :3]
+            nor = nor.reshape(-1, 3)[fi].astype(np.float64) @ N3.T
+            ln = np.linalg.norm(nor, axis=1)
+            ok = ln > 1e-12
+            nor[ok] /= ln[ok][:, None]
+            todo.append((o, fi, cen, nor, ok))
+    if not todo:
+        return {}, 0
+    tree = BVHTree.FromPolygons(V, P) if P else None
+    dist = p.decal_under_mm / 1000.0
+    eps = min(dist * 0.05, 0.0001)
+    keep, n_chk = {}, 0
+    for o, fi, cen, nor, ok in todo:
+        n_chk += len(fi)
+        under = np.zeros(len(fi), dtype=bool)
+        if tree is not None:
+            for j, (c, n, g) in enumerate(zip(cen.tolist(), nor.tolist(),
+                                              ok.tolist())):
+                if not g:
+                    under[j] = True     # degenerate face: treat as a decal
+                    continue
+                cv, nv_ = Vector(c), Vector(n)
+                if tree.ray_cast(cv + nv_ * eps, -nv_, dist + eps)[0] is not None:
+                    under[j] = True
+        if (~under).any():
+            keep[o.name] = fi[~under]
+    return keep, n_chk
+
+
+def _analyse_object(o, p, dec_re, keep=None):
     me = o.data
     nv, npoly, nloop = len(me.vertices), len(me.polygons), len(me.loops)
     co = np.empty(nv * 3, dtype=np.float32)
@@ -1273,7 +2017,9 @@ def _analyse_object(o, p, dec_re):
 
     decal = np.zeros(npoly, dtype=bool)
     if p.use_decal_material:
-        flags = [bool(m and dec_re.search(m.name)) for m in me.materials] + [False]
+        fd, fk, _fn = _slot_verdicts(o, p)
+        flags = [(bool(m and dec_re.search(mat_short(m.name))) or a) and not b
+                 for m, a, b in zip(me.materials, fd, fk)] + [False]
         decal |= np.array(flags, dtype=bool)[np.minimum(mi, len(flags) - 1)]
     damage = np.zeros(npoly, dtype=bool)
     if getattr(p, "remove_damage_faces", False) and p.damage_mat_re.strip():
@@ -1287,7 +2033,12 @@ def _analyse_object(o, p, dec_re):
     if p.use_decal_group:
         vg = _vg_mask(o)
         if vg.any():
-            decal |= np.logical_and.reduceat(vg[lv], ls)
+            tagged = np.logical_and.reduceat(vg[lv], ls)
+            fk = _slot_verdicts(o, p)[1]
+            tagged &= ~np.array(fk, dtype=bool)[np.minimum(mi, len(fk) - 1)]
+            decal |= tagged
+    if keep is not None and len(keep):
+        decal[keep] = False     # checked decal faces with nothing under them
 
     centres = np.add.reduceat(w[lv], ls, axis=0) / lt[:, None]
     if not damage.any():
@@ -1362,10 +2113,28 @@ def _analyse_object(o, p, dec_re):
 def step_geometry(context, work):
     p = context.scene.spp
     t0 = time.time()
-    dec_re = re.compile(p.decal_mat_re, re.I)
+    dec_re = re.compile(p.decal_mat_re, re.I) if p.decal_mat_re.strip() else None
+    chk_re = (re.compile(p.decal_check_re, re.I)
+              if p.decal_check_re.strip() else None)
+    pats = [x for x in (p.decal_mat_re, p.decal_check_re) if x.strip()]
+    any_re = (re.compile("|".join(f"(?:{x})" for x in pats), re.I) if pats
+              else re.compile(r"(?!x)x"))
     objs = [o for o in active_meshes(work, p)
             if len(o.data.polygons) and not o.get("spp_removed_part")]
-    recs = [_analyse_object(o, p, dec_re) for o in objs]
+    md_msg = ""
+    if p.use_material_data:
+        d = _matdata_reset(p)
+        if d and _matdata["index"]:
+            seen = {m.name for o in objs for m in o.data.materials if m}
+            vs = [_matdata_verdict(nm) for nm in seen]
+            md_msg = (f", game material data for {sum(v is not None for v in vs)}"
+                      f" of {len(vs)} materials ({vs.count('decal')} decal, "
+                      f"{vs.count('nokeep')} damage/glow, {vs.count('skin')} skin)")
+        else:
+            md_msg = ", no game material data found (name rules used)"
+    keep, n_chk = _decal_check_keep(objs, p, dec_re, chk_re)
+    n_kept = sum(len(v) for v in keep.values())
+    recs = [_analyse_object(o, p, any_re, keep.get(o.name)) for o in objs]
 
     overlay_faces = {}
     n_overlay_islands = 0
@@ -1466,8 +2235,11 @@ def step_geometry(context, work):
     set_excluded(context, geom, True)
     return (f"Geometry: removed {n_dec} decal faces, {n_dmg} built-in damage "
             f"faces and {n_ovl} overlay faces "
-            f"({n_overlay_islands} sheets) from {n_obj} objects "
-            f"in {time.time() - t0:.1f}s")
+            f"({n_overlay_islands} sheets) from {n_obj} objects"
+            + (f", kept {n_kept} of {n_chk} 'decal if on top' or decal-tagged "
+               f"faces as hull skin (nothing under them)" if n_chk else "")
+            + md_msg
+            + f" in {time.time() - t0:.1f}s")
 
 
 # ---------------------------------------------------------------------------
@@ -1503,6 +2275,329 @@ def step_modifiers(context, work):
     if n_other:
         msg += f"; {n_other} other modifiers left in place"
     return msg
+
+
+def _method_changed(p):
+    # Remesh needs thickening to be printable; Original geometry grows thin
+    # parts itself and a thickened core makes it slow and heavy
+    p.manifold_wall_mode = "NONE" if p.manifold_method == "ORIGINAL" else "THIN"
+
+
+# ---------------------------------------------------------------------------
+# Memory, save reminder and error reports (v0.11.24)
+# ---------------------------------------------------------------------------
+
+ISSUES_URL = "https://github.com/duxluxvitae/ship-print-prep/issues/new"
+ERROR_TEXT = "Ship Print Prep error report"
+# step 7 memory estimate (GB): base + per million source triangles + per
+# million core voxels (res^3 / 1e6 scaled by the ship's shape); calibrated
+# on Chris's ships, see _mem_estimate
+MEM_BASE_GB = 1.5
+MEM_PER_MTRI_GB = 1.2
+MEM_PER_MVOX_GB = 0.012
+# Auto-tune runs, refitted 17 Dec 2026 on the 24m/24n runs (12 ships,
+# 0.27-1.31 M source triangles, peak 4.2-16.3 GB): typical = base +
+# per-M-tris sits near the middle; the upper figure is typical + spread and
+# covered every one of them (largest overshoot of typical +5.8 GB, Inferno
+# at res 1000). Older 3-round searches (Terrapin/Guardian 24l, ~24 GB) ran
+# before the time limit existed.
+MEM_AUTO_BASE_GB = 3.0
+MEM_AUTO_PER_MTRI_GB = 9.0
+MEM_AUTO_KNEE_MTRI = 2.0       # above this many M source triangles ...
+MEM_AUTO_PER_MTRI_HI_GB = 4.0  # ... each extra M adds only this much
+MEM_AUTO_SPREAD_GB = 8.0
+# refitted 17 Dec 2026 on the 24m-rc1 runs (21 ships, 0.27-4.07 M source
+# tris): Perseus 3.3 M peaked at 27.9 GB, Polaris 4.1 M at 29.3 GB, where the
+# straight line said 36 and 44; largest overshoot of typical +6.3 (Inferno)
+LONG_OPS = {"spp.make_manifold", "spp.build", "spp.auto7", "spp.find_seal7",
+            "spp.find_res7", "spp.find_reduce7", "spp.simple_make",
+            "spp.run_all"}
+
+
+def _mem_info():
+    """(total GB, free GB, this Blender now GB, this Blender peak GB); any
+    value None when the system does not tell."""
+    import sys as _sys
+    tot = free = cur = peak = None
+    try:
+        if _sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("dwLength", wintypes.DWORD),
+                            ("dwMemoryLoad", wintypes.DWORD),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            ms = MS()
+            ms.dwLength = ctypes.sizeof(MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                tot, free = ms.ullTotalPhys / 2**30, ms.ullAvailPhys / 2**30
+
+            class PMC(ctypes.Structure):
+                _fields_ = [("cb", wintypes.DWORD),
+                            ("PageFaultCount", wintypes.DWORD),
+                            ("PeakWorkingSetSize", ctypes.c_size_t),
+                            ("WorkingSetSize", ctypes.c_size_t),
+                            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                            ("PagefileUsage", ctypes.c_size_t),
+                            ("PeakPagefileUsage", ctypes.c_size_t)]
+            pm = PMC()
+            pm.cb = ctypes.sizeof(PMC)
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            fn = getattr(k32, "K32GetProcessMemoryInfo", None)
+            if fn is not None:
+                fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
+                if fn(k32.GetCurrentProcess(), ctypes.byref(pm), pm.cb):
+                    cur = pm.WorkingSetSize / 2**30
+                    peak = pm.PeakWorkingSetSize / 2**30
+        elif os.path.exists("/proc/meminfo"):
+            mi = {}
+            for line in open("/proc/meminfo"):
+                k_, v_ = line.split(":", 1)
+                mi[k_] = float(v_.split()[0]) / 2**20
+            tot, free = mi.get("MemTotal"), mi.get("MemAvailable")
+            for line in open("/proc/self/status"):
+                if line.startswith("VmRSS:"):
+                    cur = float(line.split()[1]) / 2**20
+                elif line.startswith("VmHWM:"):
+                    peak = float(line.split()[1]) / 2**20
+        else:                                   # macOS: total only
+            import subprocess as _sp
+            tot = int(_sp.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
+                              text=True, timeout=2).stdout.strip()) / 2**30
+    except Exception:       # noqa: BLE001 - memory info is only a hint
+        pass
+    return tot, free, cur, peak
+
+
+def _mem_estimate(context):
+    """Rough peak memory (GB) step 7 adds for the current settings, the
+    kept triangle count and the core voxel count. None before step 1."""
+    p = context.scene.spp
+    if not p.work:
+        return None, 0, 0
+    try:
+        hull, weap = build_groups(p.work, p)
+    except Exception:       # noqa: BLE001
+        return None, 0, 0
+    objs = hull + weap
+    if not objs:
+        return None, 0, 0
+    tris = 0
+    for o in objs:
+        me = o.data
+        tris += len(me.loops) - 2 * len(me.polygons)
+    mn, mx = world_bounds(objs)
+    size = np.maximum(np.array(mx - mn, dtype=float), 1e-9)
+    vox = size.max() / max(p.manifold_res, 1)
+    mvox = float(np.prod(size / vox)) / 1e6
+    if getattr(p, "auto7_on_build", False):
+        mt = tris / 1e6
+        est = (MEM_AUTO_BASE_GB
+               + MEM_AUTO_PER_MTRI_GB * min(mt, MEM_AUTO_KNEE_MTRI)
+               + MEM_AUTO_PER_MTRI_HI_GB * max(mt - MEM_AUTO_KNEE_MTRI, 0.0))
+    else:
+        est = MEM_BASE_GB + MEM_PER_MTRI_GB * tris / 1e6 + MEM_PER_MVOX_GB * mvox
+    return est, tris, mvox
+
+
+def _long_step_warnings(context, idname):
+    """Lines for the 'before a long step' dialog; empty = nothing to say."""
+    p = context.scene.spp
+    if idname == "spp.run_all" and not (p.do_manifold or p.do_build):
+        return []
+    lines = []
+    tot, free, cur, _pk = _mem_info()
+    est, tris, _mv = _mem_estimate(context)
+    heavy = idname not in ("spp.build",) and not (
+        idname == "spp.simple_make" and p.simple_route == "BUILD")
+    if est is not None and heavy:
+        auto = getattr(p, "auto7_on_build", False)
+        hi = est + MEM_AUTO_SPREAD_GB if auto else est
+        if auto:
+            lines.append(f"Step 7 with auto-tune usually needs about {est:.0f} GB "
+                         f"of memory, and can reach {hi:.0f} GB "
+                         f"({tris / 1e6:.1f} M triangles).")
+        else:
+            lines.append(f"Step 7 may need about {est:.0f} GB of memory "
+                         f"({tris / 1e6:.1f} M triangles, resolution {p.manifold_res}).")
+        if free is not None:
+            lines.append(f"Free now: {free:.0f} GB of {tot:.0f} GB.")
+            if hi > free * 0.9:
+                lines.append("!That is more than is free: Blender may run "
+                             "out of memory and close.")
+                lines.append("!Close other programs, lower 'Resolution', "
+                             "or turn off 'Fuse into one solid'.")
+    if not bpy.data.filepath:
+        lines.append("!This file has never been saved. Save it first "
+                     "(File > Save As), so a crash doesn't lose your work.")
+    elif bpy.data.is_dirty:
+        lines.append("The file has unsaved changes.")
+    lines.append("Blender stops responding until the step is done "
+                 "(minutes on big ships). Progress shows in the status bar.")
+    return lines
+
+
+def _write_error_report(context, idname, tb):
+    """Put everything needed to reproduce a failure into a text block and
+    flag it for the panel. Returns the report text."""
+    import platform
+    p = context.scene.spp
+    tot, free, cur, peak = _mem_info()
+    ver = ".".join(str(v) for v in bl_info["version"])
+    lines = ["Ship Print Prep error report",
+             f"Add-on: {ver}",
+             f"Blender: {bpy.app.version_string}",
+             f"System: {platform.platform()}",
+             f"Time: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+             f"Button: {idname}"]
+    if tot is not None:
+        f_ = lambda v: "?" if v is None else f"{v:.1f}"   # noqa: E731
+        lines.append(f"Memory GB: total {f_(tot)}, free {f_(free)}, "
+                     f"Blender now {f_(cur)}, Blender peak {f_(peak)}")
+    try:
+        if p.source:
+            n = sum(1 for o in p.source.all_objects if o.type == "MESH")
+            lines.append(f"Source collection: {p.source.name} ({n} meshes)")
+        est, tris, mvox = _mem_estimate(context)
+        if est is not None:
+            lines.append(f"Kept triangles: {tris}, core voxels {mvox:.0f} M, "
+                         f"step 7 memory estimate {est:.1f} GB")
+    except Exception:       # noqa: BLE001
+        pass
+    lines += ["", "Error:", tb.rstrip(), "", "Last report:", p.last_report or "-",
+              "", "Settings:"]
+    for prop in p.bl_rna.properties:
+        k_ = prop.identifier
+        if k_ in ("rna_type", "last_report", "color_groups", "filaments"):
+            continue
+        try:
+            v = getattr(p, k_)
+        except Exception:   # noqa: BLE001
+            continue
+        if isinstance(v, (bool, int, float, str)):
+            lines.append(f"  {k_} = {v!r}")
+        elif hasattr(v, "name"):
+            lines.append(f"  {k_} = {v.name!r}")
+    text = "\n".join(lines)
+    tx = bpy.data.texts.get(ERROR_TEXT) or bpy.data.texts.new(ERROR_TEXT)
+    tx.clear()
+    tx.write(text)
+    p.error_pending = True
+    print(text)
+    return text
+
+
+def _guard_execute(cls):
+    """Wrap an operator's execute so an unexpected error becomes an error
+    report the user can copy, not just a Python traceback in the console."""
+    fn = cls.execute
+    if getattr(fn, "_spp_guarded", False):
+        return
+
+    def execute(self, context):
+        if type(self).bl_idname in LONG_OPS and getattr(self, "_spp_asked", False):
+            p = context.scene.spp
+            if p.save_before_long and bpy.data.filepath and bpy.data.is_dirty:
+                try:
+                    bpy.ops.wm.save_mainfile()
+                except Exception as e:      # noqa: BLE001 - go on unsaved
+                    print("Ship Print Prep: save before the step failed:", e)
+        try:
+            return fn(self, context)
+        except Exception:   # noqa: BLE001 - reported to the user below
+            import traceback
+            tb = traceback.format_exc()
+            _write_error_report(context, type(self).bl_idname, tb)
+            last = tb.strip().splitlines()[-1][:160]
+            msg = (f"{type(self).bl_label} failed: {last}. Click 'Copy Error "
+                   "Report' at the top of the Ship Prep panel and paste it "
+                   "into a GitHub issue")
+            try:
+                context.scene.spp.last_report = msg
+            except Exception:   # noqa: BLE001
+                pass
+            self.report({"ERROR"}, msg)
+            return {"CANCELLED"}
+    execute._spp_guarded = True
+    cls.execute = execute
+    if cls.bl_idname in LONG_OPS \
+            and not hasattr(cls, "invoke"):
+        cls.invoke = _long_invoke
+        cls.draw = _long_draw
+
+
+def _long_invoke(self, context, event):
+    p = context.scene.spp
+    lines = _long_step_warnings(context, self.bl_idname) if p.ask_before_long else []
+    if not lines:
+        return self.execute(context)
+    self._spp_asked = True
+    self._spp_lines = lines
+    return context.window_manager.invoke_props_dialog(self, width=480)
+
+
+def _long_draw(self, context):
+    p = context.scene.spp
+    col = self.layout.column(align=True)
+    for line in getattr(self, "_spp_lines", None) or \
+            _long_step_warnings(context, self.bl_idname):
+        row = col.row()
+        if line.startswith("!"):
+            row.alert = True
+            row.label(text=line[1:], icon="ERROR")
+        else:
+            row.label(text=line)
+    if bpy.data.filepath:
+        self.layout.prop(p, "save_before_long")
+    self.layout.prop(p, "ask_before_long", text="Show this before long steps")
+
+
+class SPP_OT_copy_error_report(bpy.types.Operator):
+    bl_idname = "spp.copy_error_report"
+    bl_label = "Copy Error Report"
+    bl_description = ("Copy the report of the last error to the clipboard, "
+                      "to paste into a GitHub issue")
+
+    def execute(self, context):
+        tx = bpy.data.texts.get(ERROR_TEXT)
+        if tx is None:
+            self.report({"WARNING"}, "No error report")
+            return {"CANCELLED"}
+        context.window_manager.clipboard = tx.as_string()
+        self.report({"INFO"}, "Error report copied. Paste it into a new "
+                              "issue on GitHub (Report on GitHub button)")
+        return {"FINISHED"}
+
+
+class SPP_OT_open_issues(bpy.types.Operator):
+    bl_idname = "spp.open_issues"
+    bl_label = "Report on GitHub"
+    bl_description = "Open a new issue for Ship Print Prep on GitHub"
+
+    def execute(self, context):
+        bpy.ops.wm.url_open(url=ISSUES_URL)
+        return {"FINISHED"}
+
+
+class SPP_OT_dismiss_error(bpy.types.Operator):
+    bl_idname = "spp.dismiss_error"
+    bl_label = "Dismiss"
+    bl_description = "Hide the error box (the report stays in the Text Editor)"
+
+    def execute(self, context):
+        context.scene.spp.error_pending = False
+        return {"FINISHED"}
 
 
 # ---------------------------------------------------------------------------
@@ -1623,6 +2718,41 @@ class SPP_OT_run_all(bpy.types.Operator):
         p.last_report = " | ".join(msgs)
         self.report({"INFO"}, f"Ran {len(msgs)} steps - see the report in the panel")
         return {"FINISHED"}
+
+
+def _simple_route_changed(p):
+    # step 10 paints the model Simple mode just built
+    p.color_target = "MANIFOLD" if p.simple_route == "MANIFOLD" else "PRINT"
+
+
+class SPP_OT_simple_make(bpy.types.Operator):
+    bl_idname = "spp.simple_make"
+    bl_label = "Make Printable Model"
+    bl_description = ("Run steps 1-6 (working copy, empties, hidden, sort, "
+                      "geometry, modifiers) and then step 7 or step 8, "
+                      "whichever is picked. Uses the current settings of "
+                      "every step")
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        p = context.scene.spp
+        if p.source is None:
+            self.report({"ERROR"}, "Pick the source collection first")
+            return {"CANCELLED"}
+        if context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        msgs = [step_prepare(context)]
+        work = need_work(self, context)
+        if work is None:
+            return {"CANCELLED"}
+        last = step_manifold if p.simple_route == "MANIFOLD" else step_build
+        for fn in (step_empties, step_hidden, step_sort, step_geometry,
+                   step_modifiers, last):
+            msgs.append(fn(context, work))
+        _simple_route_changed(p)
+        for m in msgs:
+            print("Ship Print Prep:", m)
+        return _finish(self, context, " | ".join(msgs))
 
 
 class SPP_OT_purge(bpy.types.Operator):
@@ -2206,10 +3336,15 @@ def step_find_seal8(context, work):
 # ---------------------------------------------------------------------------
 
 RES_STEP = 50           # the result is rounded up to a multiple of this
-RES_REF_MIN = 1500      # the comparison build is at least this fine
+RES_REF_MIN = 1500      # the comparison build is at most this fine (was: at least)
+RES_REF_PRINT_MM = 0.2  # ...and fine enough for this detail on the print
 RES_FILL_TOL = 0.97     # the inside must stay this filled vs the fine core
 RES_VIS_TOL = 1.25      # the visible core may grow by this factor ...
 RES_VIS_ABS = 0.002     # ... plus this share of the fine core's area
+RES_SHIP_VOXEL_MAX = 0.25  # core voxel at most this big at ship scale (m):
+                           # only long ships are affected (above 75 m); the
+                           # Polaris (166 m) ended at res 350 = 473 mm voxels
+                           # with 8% of the surface >0.25 mm off (0.12.0-rc1)
 
 
 def core_probe(context, src, tree, voxel, seal, inset, open_depth, reach):
@@ -2300,8 +3435,13 @@ def step_find_res7(context, work):
     thicken = p.manifold_wall_mode != "NONE"
     wall = num["wall_mm"] / k
     r_thick = _res_up(length * 2.1 / wall) if thicken else r_min
-    floor_r = max(r_min, r_thick)
-    ref_r = min(max(p.manifold_res, RES_REF_MIN), r_max)
+    r_ship = _res_up(length / RES_SHIP_VOXEL_MAX)
+    floor_r = max(r_min, r_thick, r_ship)
+    # the comparison core only needs to be finer than the printer can show:
+    # 0.2 mm on the print (1000 at 200 mm), never coarser than the current
+    # setting; a fixed 1500 took 18-23 min per round on big ships (v0.11.24)
+    ref_print = _res_up(p.target_length_mm / RES_REF_PRINT_MM)
+    ref_r = min(max(p.manifold_res, min(ref_print, RES_REF_MIN)), r_max)
     open_depth = 0.0
     if p.orig_open_gaps:
         open_depth = (p.orig_open_depth_mm / 1000.0
@@ -2394,6 +3534,10 @@ def step_find_res7(context, work):
         msg += (f" | Lower is not allowed: below {r_thick} the voxels are "
                 f"too coarse to thicken parts to the "
                 f"{num['wall_mm']:.2f} mm minimum wall")
+    elif best == r_ship and r_ship > r_min:
+        msg += (f" | Lower is not allowed: below {r_ship} the core is coarser "
+                f"than {RES_SHIP_VOXEL_MAX * 1000:.0f} mm at ship scale and "
+                f"panel edges go soft on a ship this long")
     elif best == r_min:
         msg += f" | {r_min} is the lowest setting"
     if best < r_detail:
@@ -2542,6 +3686,8 @@ def step_find_reduce7(context, work):
 # ---------------------------------------------------------------------------
 
 AUTO_ROUNDS = 3         # most seal/resolution passes before giving up
+AUTO_SEAL_SETTLE = 0.15  # seal moving less than this share counts as settled
+AUTO_RES_SETTLE = 0.30   # ...and resolution moving one search step or less
 
 
 def step_auto7(context, work):
@@ -2565,18 +3711,49 @@ def step_auto7(context, work):
         detail.append(msg.split(" | ")[0])
         return msg
 
+    limit = p.auto7_max_min * 60.0
+
+    def over():
+        return limit > 0 and time.time() - t0 > limit
+
+    def close(a, b, tol):
+        return abs(a - b) <= tol * max(abs(a), abs(b), 1e-9)
+
     run("seal", step_find_seal7)
-    settled = False
+    settled = timed_out = False
+    hist = [(p.manifold_res, p.manifold_seal_mm)]
+    # each search's own answers, to pick the safe side from two ROUNDS (hist
+    # holds a resolution and a seal entry per round, so its last two were
+    # one round: Gladius 24n kept res 300 and dropped the 600 of round 2)
+    res_ans, seal_ans = [], [p.manifold_seal_mm]
     for _round in range(AUTO_ROUNDS):
         before = (p.manifold_res, p.manifold_seal_mm)
+        if over():
+            timed_out = True
+            break
         run("resolution", step_find_res7)
-        if p.manifold_res == before[0]:
+        hist.append((p.manifold_res, p.manifold_seal_mm))
+        res_ans.append(p.manifold_res)
+        # one resolution step (x0.75) or less counts as settled
+        if close(p.manifold_res, before[0], AUTO_RES_SETTLE):
             settled = True
+            break
+        if over():
+            timed_out = True
             break
         run("seal", step_find_seal7)
-        if p.manifold_seal_mm == before[1]:
+        hist.append((p.manifold_res, p.manifold_seal_mm))
+        seal_ans.append(p.manifold_seal_mm)
+        if close(p.manifold_seal_mm, before[1], AUTO_SEAL_SETTLE) or (
+                p.manifold_seal_mm < 0.5 and before[1] < 0.5):
             settled = True
             break
+    if not settled and res_ans:
+        # still moving: keep the safe side of the last two answers, the
+        # finer resolution and the wider seal (Sabre fell to res 300 with a
+        # seal it never tested there, v0.11.24)
+        p.manifold_res = max(res_ans[-2:])
+        p.manifold_seal_mm = max(seal_ans[-2:])
     # 'Reduce faces' is not used while fusing, so don't spend time on it
     fusing = (p.manifold_method == "ORIGINAL" and p.orig_fuse
               and not p.orig_union)
@@ -2596,9 +3773,13 @@ def step_auto7(context, work):
         parts.append(now if now.endswith(old) else f"{now} (was {old})")
     msg = ("Auto: set " + ", ".join(parts) + ". Run 7. Make Manifold to "
            "build with them")
-    if not settled:
+    if timed_out:
+        msg += (f" | Stopped at the {p.auto7_max_min} min time limit; the "
+                "safest values found so far are kept")
+    elif not settled:
         msg += (" | Seal and resolution were still moving after "
-                f"{AUTO_ROUNDS} rounds; the last values are kept")
+                f"{AUTO_ROUNDS} rounds; the finer resolution and wider seal "
+                "of the last two are kept")
     return (msg + " | " + " | ".join(detail)
             + f" | Full results are in the system console | "
             f"{time.time() - t0:.0f}s")
@@ -2607,6 +3788,19 @@ def step_auto7(context, work):
 # ---------------------------------------------------------------------------
 # Step 9 - wall thickness check and heatmap
 # ---------------------------------------------------------------------------
+
+FILL_ATTR = "spp_joint_fill"     # face attribute: hidden joint fill shell (step 7)
+
+
+def _fill_faces(me):
+    """Faces of the hidden 'Fill joints' shell, or None."""
+    a = me.attributes.get(FILL_ATTR)
+    if a is None or a.domain != "FACE" or len(a.data) != len(me.polygons):
+        return None
+    v = np.zeros(len(me.polygons), dtype=bool)
+    a.data.foreach_get("value", v)
+    return v if v.any() else None
+
 
 def measure_walls(ob, mm_per_unit, wall_mm, line_mm):
     """Measure the wall thickness of a print model at every vertex (a ray
@@ -2618,10 +3812,23 @@ def measure_walls(ob, mm_per_unit, wall_mm, line_mm):
     if nv == 0 or len(me.polygons) == 0:
         return None
     tree = None
-    try:        # fast path, needs the object to be in the view layer
-        tree = BVHTree.FromObject(ob, bpy.context.evaluated_depsgraph_get())
-    except Exception:
-        tree = None
+    fill = _fill_faces(me)
+    fill_v = None
+    if fill is not None:
+        # the 'Fill joints' shell overlaps the model on purpose (the slicer
+        # merges them); measured with it, every wall next to it reads thin.
+        # Measure the model alone and leave the shell grey
+        _V0, lv0, ls0, lt0 = mesh_arrays(me)
+        keep_f = np.flatnonzero(~fill)
+        fill_v = np.ones(nv, dtype=bool)
+        fill_v[lv0[np.repeat(~fill, lt0)]] = False
+        polys = [lv0[ls0[i]:ls0[i] + lt0[i]].tolist() for i in keep_f.tolist()]
+        tree = BVHTree.FromPolygons(_V0.tolist(), polys)
+    if tree is None:
+        try:        # fast path, needs the object to be in the view layer
+            tree = BVHTree.FromObject(ob, bpy.context.evaluated_depsgraph_get())
+        except Exception:
+            tree = None
     if tree is None:
         bm = bmesh.new()
         bm.from_mesh(me)
@@ -2641,10 +3848,14 @@ def measure_walls(ob, mm_per_unit, wall_mm, line_mm):
         starts = (co[c0:c0 + chunk] - no[c0:c0 + chunk] * eps).tolist()
         dirs = (-no[c0:c0 + chunk]).tolist()
         for i in range(len(starts)):
+            if fill_v is not None and fill_v[c0 + i]:
+                continue
             hit = cast(starts[i], dirs[i])
             if hit[0] is not None:
                 dist[c0 + i] = hit[3]
     t = (dist + eps) * mm_per_unit                  # thickness in print mm
+    if fill_v is not None:
+        t[fill_v] = np.inf          # not measured: shown as fine, not counted
 
     # surface area carried by each vertex, so the percentages are by area
     _V, lv, ls, lt = mesh_arrays(me)
@@ -2652,6 +3863,8 @@ def measure_walls(ob, mm_per_unit, wall_mm, line_mm):
     me.polygons.foreach_get("area", pa)
     va = np.bincount(lv, weights=np.repeat(pa / np.maximum(lt, 1), lt),
                      minlength=nv)
+    if fill_v is not None:
+        va = np.where(fill_v, 0.0, va)
     total = max(float(va.sum()), 1e-30)
 
     under_line = t < line_mm * WALL_TOL
@@ -2683,6 +3896,7 @@ def measure_walls(ob, mm_per_unit, wall_mm, line_mm):
         "under_wall_pct": 100.0 * float(va[under_wall].sum()) / total,
         "skin_pct": 100.0 * float(va[skin].sum()) / total,
         "wall_mm": wall_mm, "line_mm": line_mm,
+        "fill_left_out": fill_v is not None,
     }
     for k, v in res.items():
         ob["spp_wall_" + k] = v
@@ -2690,6 +3904,8 @@ def measure_walls(ob, mm_per_unit, wall_mm, line_mm):
 
 
 def wall_message(name, res, solid, seal="8. Seal gaps up to' (1 mm is the default)"):
+    if res.get("fill_left_out"):
+        name += ", joint fill left out"
     msg = (f"Walls, {name}: thinnest {res['thinnest_mm']:.2f} mm, "
            f"{res['under_wall_pct']:.1f}% of the surface under the "
            f"{res['wall_mm']:.2f} mm min wall, "
@@ -3605,9 +4821,232 @@ def _mark_project_changes(path, keys):
     shutil.move(tmp, path)
 
 
+def _box_mesh(x0, x1, y0, y1, z0, z1):
+    """A closed box as numpy verts, tris (outward faces)."""
+    v = np.array([[x, y, z] for z in (z0, z1) for y in (y0, y1) for x in (x0, x1)], float)
+    t = np.array([[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4],
+                  [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]])
+    return v, t
+
+
+def _stamp_site(co, tv, w_mm, h_mm, allowed=None, margin_mm=2.0, cell=0.5, bin_mm=0.3):
+    """Find room for a w x h mm box (plus margin) on a flat face that faces
+    down in the print: the face on the plate first, else the biggest flat
+    underside at any height. 'allowed' limits it to some triangles (the
+    ship's own underside). Returns the centre (x, y), the face height z and
+    whether the box is turned 90 degrees, or None."""
+    tri = co[tv]
+    n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    ln = np.linalg.norm(n, axis=1)
+    ok = ln > 1e-12
+    nz = np.zeros(len(tri))
+    nz[ok] = n[ok, 2] / ln[ok]
+    dn = nz < -0.97
+    if allowed is not None:
+        dn &= allowed
+    if not dn.any():
+        return None
+    tz = tri[:, :, 2].mean(1)
+    area = ln * 0.5
+    zb = np.floor(tz / bin_mm).astype(np.int64)
+    bins = {}
+    for k in np.unique(zb[dn]):
+        bins[int(k)] = float(area[dn & (zb == k)].sum())
+    order = sorted(bins, key=lambda k: (k != 0, -bins[k]))
+    need = (w_mm + 2 * margin_mm) * (h_mm + 2 * margin_mm)
+    for k in order[:12]:
+        if bins[k] < need:
+            continue
+        sel = dn & (zb == k)
+        got = _stamp_window(tri[sel][:, :, :2], w_mm, h_mm, margin_mm, cell)
+        if got is not None:
+            return got[0], got[1], float(tz[sel].mean()), got[2]
+    return None
+
+
+def _stamp_window(tri, w_mm, h_mm, margin_mm, cell):
+    """The box position on one flat area (2D triangles), or None."""
+    lo = tri.reshape(-1, 2).min(0) - cell
+    hi = tri.reshape(-1, 2).max(0) + cell
+    nx, ny = (np.ceil((hi - lo) / cell)).astype(int) + 1
+    if nx * ny > 40_000_000:
+        return None
+    grid = np.zeros((ny, nx), dtype=bool)
+    for a, b, c in tri:
+        tl = np.floor((np.minimum(np.minimum(a, b), c) - lo) / cell).astype(int)
+        th = np.ceil((np.maximum(np.maximum(a, b), c) - lo) / cell).astype(int)
+        xs = lo[0] + (np.arange(tl[0], th[0] + 1) + 0.5) * cell
+        ys = lo[1] + (np.arange(tl[1], th[1] + 1) + 0.5) * cell
+        X, Y = np.meshgrid(xs, ys)
+        d = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+        if abs(d) < 1e-12:
+            continue
+        l1 = ((b[1] - c[1]) * (X - c[0]) + (c[0] - b[0]) * (Y - c[1])) / d
+        l2 = ((c[1] - a[1]) * (X - c[0]) + (a[0] - c[0]) * (Y - c[1])) / d
+        inside = (l1 >= -1e-9) & (l2 >= -1e-9) & (1 - l1 - l2 >= -1e-9)
+        grid[tl[1]:th[1] + 1, tl[0]:th[0] + 1] |= inside[:grid.shape[0] - tl[1], :grid.shape[1] - tl[0]]
+    sat = np.zeros((ny + 1, nx + 1), dtype=np.int64)
+    sat[1:, 1:] = grid.cumsum(0).cumsum(1)
+    best = None
+    for turned in (False, True):
+        bw, bh = (h_mm, w_mm) if turned else (w_mm, h_mm)
+        kx = int(np.ceil((bw + 2 * margin_mm) / cell))
+        ky = int(np.ceil((bh + 2 * margin_mm) / cell))
+        if kx > nx or ky > ny:
+            continue
+        full = (sat[ky:, kx:] - sat[:-ky, kx:] - sat[ky:, :-kx] + sat[:-ky, :-kx]) == kx * ky
+        iy, ix = np.nonzero(full)
+        if len(iy) == 0:
+            continue
+        cx = lo[0] + (ix + kx * 0.5) * cell
+        cy = lo[1] + (iy + ky * 0.5) * cell
+        mid = np.array([cx.mean(), cy.mean()])
+        k = int(np.argmin((cx - mid[0]) ** 2 + (cy - mid[1]) ** 2))
+        cand = (float(cx[k]), float(cy[k]), turned, len(iy))
+        if best is None or cand[3] > best[3]:
+            best = cand
+    return None if best is None else best[:3]
+
+
+def _parse_transform(s):
+    """A 3MF transform string as a 4x4 matrix."""
+    f = [float(x) for x in s.split()]
+    m = np.eye(4)
+    m[:3, 0], m[:3, 1], m[:3, 2], m[:3, 3] = f[0:3], f[3:6], f[6:9], f[9:12]
+    return m
+
+
+def _add_stamp_to_3mf(path, co, tv, rot=None, size_mm=6.0, log=print):
+    """Add the maker's mark to a Bambu project: two side-by-side squares on a
+    flat face of the ship's underside, as modifiers of the same object (no
+    second part, no second filament). On a raised underside, which prints as
+    a bridge, one square's lines run at 45 degrees and the other's at 135,
+    so the mark shows as a small herringbone patch in the sheen; on a face on
+    the plate both squares print concentric. The surface stays flush.
+    'rot' is the print rotation, so that only faces that are the ship's own
+    underside are used. Returns a note for the report, or None."""
+    import os, re as _re, uuid, zipfile, shutil, tempfile
+    allowed = None
+    if rot is not None:
+        tri = co[tv]
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        ln = np.linalg.norm(n, axis=1)
+        ln[ln < 1e-12] = 1.0
+        ship_n = (n / ln[:, None]) @ np.asarray(rot)      # back to ship axes
+        allowed = ship_n[:, 2] < -0.9
+    site = None
+    for s in (size_mm, size_mm * 0.75, size_mm * 0.5):
+        if s < 2.5:
+            break
+        site = _stamp_site(co, tv, 2 * s, s, allowed)
+        if site is not None:
+            break
+    if site is None:
+        log("stamp: no flat face on the ship's underside big enough for it, left out")
+        return None
+    cx, cy, fz, turned = site
+    fz = 0.0 if fz < 0.3 else fz
+    z0, z1 = fz - 0.2, fz + 1.2              # all the bottom layers
+    boxes = []
+    for i, ang in enumerate((45, 135)):
+        a0, a1 = -s + i * s, i * s            # the two squares side by side
+        if turned:
+            v, t = _box_mesh(cx - s * 0.5, cx + s * 0.5, cy + a0, cy + a1, z0, z1)
+        else:
+            v, t = _box_mesh(cx + a0, cx + a1, cy - s * 0.5, cy + s * 0.5, z0, z1)
+        boxes.append((v, t, ang))
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        root = z.read("3D/3dmodel.model").decode("utf-8")
+        mcfg_name = "Metadata/model_settings.config"
+        mcfg = z.read(mcfg_name).decode("utf-8") if mcfg_name in names else None
+        comp = _re.search(r'<component\b[^>]*?p:path="([^"]+)"[^>]*?/>', root)
+        if comp is None or mcfg is None:
+            log("stamp: the project layout is not the one expected, left out")
+            return None
+        sub = comp.group(1).lstrip("/")
+        subxml = z.read(sub).decode("utf-8")
+    ctag = comp.group(0)
+    m_t = _re.search(r'transform="([^"]+)"', ctag)
+    m_obj = _re.search(r'objectid="(\d+)"', ctag)
+    total = _parse_transform(m_t.group(1)) if m_t else np.eye(4)
+    pid = None
+    for ob_m in _re.finditer(r'<object\b[^>]*\bid="(\d+)"[^>]*>.*?</object>', root, _re.S):
+        if ctag in ob_m.group(0):
+            pid = ob_m.group(1)
+            break
+    m_ob = _re.search(r'<object id="' + str(pid) + r'"[^>]*>.*?</object>', mcfg, _re.S)
+    if pid is None or m_ob is None:
+        log("stamp: the project layout is not the one expected, left out")
+        return None
+    item = _re.search(r'<item\b[^>]*objectid="' + pid + r'"[^>]*/>', root)
+    if item is not None:
+        it_t = _re.search(r'transform="([^"]+)"', item.group(0))
+        if it_t:
+            total = _parse_transform(it_t.group(1)) @ total
+    # where Bambu put the model, against where we put it on the plate
+    sv = np.array([[float(a), float(b), float(c)] for a, b, c in _re.findall(
+        r'<vertex x="([-0-9.eE+]+)" y="([-0-9.eE+]+)" z="([-0-9.eE+]+)"', subxml)])
+    shift = np.zeros(3)
+    if len(sv):
+        on_plate = sv @ total[:3, :3].T + total[:3, 3]
+        shift = (on_plate.min(0) + on_plate.max(0)) * 0.5 - (co.min(0) + co.max(0)) * 0.5
+        shift[2] = on_plate.min(0)[2] - co.min(0)[2]
+        if np.abs(shift).max() > 0.05:
+            log(f"stamp: Bambu moved the model by {np.round(shift, 2).tolist()} mm, following it")
+    inv = np.linalg.inv(total)
+    ids = [int(x) for x in _re.findall(r'<object\b[^>]*\bid="(\d+)"', subxml)]
+    ids += [int(x) for x in _re.findall(r'<object\b[^>]*\bid="(\d+)"', root)]
+    nid = max(ids + [0]) + 1
+    blk = m_ob.group(0)
+    mat = _re.search(r'<part id="' + (m_obj.group(1) if m_obj else "1")
+                     + r'"[^>]*>.*?(<metadata key="matrix" value="[^"]*"/>)', blk, _re.S)
+    objs, comps, parts = "", "", ""
+    for i, (v, t, ang) in enumerate(boxes):
+        oid = nid + i
+        lv = (v + shift) @ inv[:3, :3].T + inv[:3, 3]
+        vx = "".join(f'<vertex x="{a:.6f}" y="{b:.6f}" z="{c:.6f}"/>' for a, b, c in lv)
+        tx = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in t)
+        u = f' p:UUID="{uuid.uuid4()}"' if "p:UUID" in subxml else ""
+        objs += (f'<object id="{oid}"{u} type="model"><mesh><vertices>{vx}</vertices>'
+                 f'<triangles>{tx}</triangles></mesh></object>\n')
+        u2 = f' p:UUID="{uuid.uuid4()}"' if "p:UUID" in ctag else ""
+        comps += (f'<component p:path="{comp.group(1)}" objectid="{oid}"{u2}'
+                  + (f' transform="{m_t.group(1)}"' if m_t else "") + "/>")
+        parts += (f'    <part id="{oid}" subtype="modifier_part">\n'
+                  f'      <metadata key="name" value="Ship Print Prep mark {i + 1}"/>\n'
+                  + (f"      {mat.group(1)}\n" if mat else "")
+                  + f'      <metadata key="bridge_angle" value="{ang}"/>\n'
+                  f'      <metadata key="bottom_surface_pattern" value="concentric"/>\n'
+                  f'    </part>\n')
+    k = subxml.rfind("</resources>")
+    subxml = subxml[:k] + objs + subxml[k:]
+    root = root.replace(ctag, ctag + comps, 1)
+    k = blk.rfind("</object>")
+    mcfg = mcfg.replace(blk, blk[:k] + parts + blk[k:], 1)
+    tmp = tempfile.mktemp(suffix=".3mf", dir=os.path.dirname(path))
+    with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+        for it in zin.infolist():
+            if it.filename == "3D/3dmodel.model":
+                data = root.encode("utf-8")
+            elif it.filename == sub:
+                data = subxml.encode("utf-8")
+            elif it.filename == mcfg_name:
+                data = mcfg.encode("utf-8")
+            else:
+                data = zin.read(it.filename)
+            zout.writestr(it, data)
+    shutil.move(tmp, path)
+    where = "the face on the plate" if fz == 0.0 else f"the flat underside {fz:.1f} mm up"
+    note = (f"maker's mark ({2 * s:g} x {s:g} mm) on the ship's underside at "
+            f"{cx:.0f}, {cy:.0f} mm, {where}, same filament")
+    log(note)
+    return note
+
+
 def export_bambu_project(ob, mm_per_unit, path, exe, printer, process, filament,
                          tilt_x=0.0, tilt_y=0.0, tilt_z=0.0, arachne=True,
-                         close_seams_mm=0.4, log=print):
+                         close_seams_mm=0.4, stamp=None, log=print):
     """Write a Bambu Studio project (.3mf) with the model turned to the print
     position and standing in the middle of the plate, and the printer,
     process and filament presets in it, with Arachne walls (if asked) and
@@ -3677,6 +5116,14 @@ def export_bambu_project(ob, mm_per_unit, path, exe, printer, process, filament,
             if (k == "wall_generator" and arachne) or (k == "slice_closing_radius" and close_seams_mm > 0.0)]
     if keys:
         _mark_project_changes(path, keys)
+    if stamp:
+        try:
+            note = _add_stamp_to_3mf(path, co, tv, rot=print_rotation(tilt_x, tilt_y, tilt_z),
+                                     log=log, **stamp)
+        except Exception as e:
+            note = None
+            log(f"stamp: left out ({e})")
+        changed.append("maker's mark added" if note else "no room for the maker's mark")
     return {"path": path, "changed": changed, "size_mm": [round(float(v), 1) for v in size],
             "process": process, "printer": printer}
 
@@ -4231,7 +5678,7 @@ def material_areas(objs, skip):
                 continue
             mat = me.materials[i] if i < len(me.materials) else None
             nm = mat.name if mat else ""
-            if nm and skip is not None and skip.search(nm):
+            if nm and skip is not None and skip.search(mat_short(nm)):
                 continue
             key = color_group_key(nm) if nm else "Other"
             area[key] = area.get(key, 0.0) + a * sc
@@ -4327,7 +5774,7 @@ def color_source(objs, p):
         for mat in (slot_materials(o) if shader_fil is not None
                     else me.materials):
             nm = mat.name if mat else ""
-            if nm and skip is not None and skip.search(nm):
+            if nm and skip is not None and skip.search(mat_short(nm)):
                 slots.append(0)
             elif shader_fil is not None:
                 slots.append(shader_fil(nm) or other)
@@ -4559,7 +6006,7 @@ def _carried_filaments(ob, me, cen, p):
     shader_fil = shader_group_of(p)[0] if p.color_from == "SHADER" else None
     lut = []
     for nm in list(ob.get("spp_mat_names") or []):
-        if nm and skip is not None and skip.search(nm):
+        if nm and skip is not None and skip.search(mat_short(nm)):
             lut.append(0)
             continue
         if shader_fil is not None:
@@ -5081,7 +6528,7 @@ def scan_shader_groups(work, p):
     mat_group = {}
     gacc = {}                       # label -> [rgb*area, area, seen area]
     for nm, a in area.items():
-        if skip is not None and skip.search(nm):
+        if skip is not None and skip.search(mat_short(nm)):
             continue
         rgb, seen = mc.get(nm, (np.array([0.5, 0.5, 0.5]), 0.0))
         slot = palette_slot(bpy.data.materials.get(nm))
@@ -5255,6 +6702,13 @@ class Progress:
             typical = self.weights[self.i] * self.scale * (1.0 - self.frac)
             if self.frac == 0.0 and spent > typical:
                 return (left_w - self.weights[self.i]) * self.scale + spent * 0.25
+            # part way through a stage that runs slower than its typical
+            # time: go by its own pace (Guardian fuse showed '0:03 left' for
+            # 29 min, v0.11.24m)
+            if 0.0 < self.frac < 1.0:
+                own = spent * (1.0 - self.frac) / self.frac
+                if own > typical:
+                    return (left_w - self.weights[self.i] * (1.0 - self.frac)) * self.scale + own
         return left_w * self.scale
 
     def _line(self):
@@ -5304,6 +6758,12 @@ class Progress:
         self.t_stage = time.time()
         self.frac = 0.0
         self.detail = detail
+        self._show()
+
+    def phase(self, frac, text):
+        """Part of the running stage that has no counter (one long call)."""
+        self.frac = min(max(frac, 0.0), 1.0)
+        self.detail = text
         self._show()
 
     def sub(self, done, total, what="part"):
@@ -7086,7 +8546,8 @@ def _fuse_shells(me, shell, fmat, prog=None, mm_per_unit=0.0,
     parts, n_rej, t_rej = [], 0, 0
     for k, idx in enumerate(groups):
         if prog is not None and k % 250 == 0:
-            prog.sub(k, len(groups), "part")
+            prog.phase(0.10 * k / max(len(groups), 1),
+                       f"part {k} of {len(groups)}")
         uv, inv = np.unique(T[idx].ravel(), return_inverse=True)
         try:
             m = mf.Manifold(mf.Mesh(
@@ -7107,8 +8568,15 @@ def _fuse_shells(me, shell, fmat, prog=None, mm_per_unit=0.0,
         rep["error"] = "no part could be fused"
         return None, None, rep
     if prog is not None:
-        prog.sub(len(groups), len(groups), "part")
+        prog.phase(0.10, f"joining {len(parts):,} parts into one solid")
     u = mf.Manifold.batch_boolean(parts, mf.OpType.Add)
+    # the union is lazy: without this it ran inside simplify() under the
+    # 'cleaning up' label (Guardian: 18 min at '0:03 left', 0.12.0-rc1)
+    u.num_tri()
+    # the clean-up after the join can take longer than the join itself
+    # (Polaris rc2: 30 s join, 20+ min clean-up), so each part is shown
+    if prog is not None:
+        prog.phase(0.20, "merging sliver edges")
     if mm_per_unit > 0.0:       # merge sliver edges a slicer would collapse
         u = u.simplify(SLICER_MERGE_MM / mm_per_unit)
     out = u.to_mesh()
@@ -7116,15 +8584,21 @@ def _fuse_shells(me, shell, fmat, prog=None, mm_per_unit=0.0,
     oT = np.array(out.tri_verts, dtype=np.int64)
     oid = np.array(out.face_id, dtype=np.int64)
     if join_core is not None:
+        if prog is not None:
+            prog.phase(0.25, "joining loose pieces to the hull")
         oV, oT, oid, rep["join"] = _join_loose(oV, oT, oid, join_core, voxel,
                                                mm_per_unit, mf, join_grow,
                                                join_reach)
+    if prog is not None:
+        prog.phase(0.30, "removing parts sealed inside")
     keep, rep["inner"] = _inner_parts(oV, oT)
     rep["inner"]["tris_removed"] = int((~keep).sum())
     if not keep.all():
         oT, oid = oT[keep], oid[keep]
         used, inv = np.unique(oT.ravel(), return_inverse=True)
         oV, oT = oV[used], inv.reshape(-1, 3).astype(np.int64)
+    if prog is not None:
+        prog.phase(0.35, "moving touching corners apart for the slicer")
     if mm_per_unit > 0.0:
         oV, rep["corners_moved"], rep["corners_still_shared"] = \
             _slicer_safe(oV, oT, mm_per_unit)
@@ -7827,6 +9301,10 @@ def _build_original(context, objs, name, voxel, wall, seal, thicken, union,
     # side panels, belly; v0.11.9). The outside moves only at these spots.
     info["thin_pushed"] = 0
     if min_feature_mm > 0.0 and mm_per_unit > 0.0 and len(result.vertices):
+        # the longest part of this stage on big ships (Guardian rc2: 10+
+        # min after the join); shown so the time left can follow it
+        if do_fuse:
+            prog.phase(0.40, "finding thin spots")
         g_min = min_feature_mm / mm_per_unit
         push_max = THIN_PUSH_MAX_MM / mm_per_unit
         info["thin_split"] = _split_thin_faces(result, g_min,
@@ -7870,6 +9348,12 @@ def _build_original(context, objs, name, voxel, wall, seal, thicken, union,
         # a few rounds: on folded parts one round measured along the corner
         # direction left the faces still thin across (MOLE rear, v0.11.9)
         for _round in range(3):
+            if do_fuse:
+                # round 1 also works out which side of each wall shows
+                # and takes ~80% of the time (Guardian rc2b: 13.5 / 1.6
+                # / 1.7 min)
+                prog.phase((0.45, 0.88, 0.94)[_round],
+                           f"thickening thin spots, round {_round + 1} of 3")
             pv = np.empty(nvr * 3)
             result.vertices.foreach_get("co", pv)
             pv = pv.reshape(-1, 3)
@@ -7990,6 +9474,13 @@ def _build_original(context, objs, name, voxel, wall, seal, thicken, union,
         fill = joint_fill_mesh(context, result, seam_gap_mm / mm_per_unit)
         info["seam_pieces"] = 1 if len(fill.polygons) else 0
         info["seam_faces"] = append_mesh(result, fill) if len(fill.polygons) else 0
+        if info["seam_faces"]:
+            # mark the fill shell, so the step 9 wall check can leave it out
+            fa = result.attributes.get(FILL_ATTR) or \
+                result.attributes.new(FILL_ATTR, "BOOLEAN", "FACE")
+            fv = np.zeros(len(result.polygons), dtype=bool)
+            fv[len(result.polygons) - info["seam_faces"]:] = True
+            fa.data.foreach_set("value", fv)
         bpy.data.meshes.remove(fill)
         info["seam_s"] = round(time.time() - t_s, 1)
     result.name = name
@@ -8134,6 +9625,8 @@ FLOAT_TOUCH_MM = 0.01  # pieces closer than this to the ship count as attached
 FLOAT_SNAP_MM = 0.3    # game pieces up to this far off the ship are moved onto it
 FLOAT_OVERLAP_MM = 0.05  # ...and sunk this far into it, so the slicer merges them
 FLOAT_DROP_MAX_MM = 2.0  # visible game pieces further off are dropped up to this size
+FLOAT_SPECK_MM = 1.0    # loose pieces smaller than this are dropped, not moved (they
+                        # print as a blob, and a moved speck still reads as loose)
 
 
 def _vertex_islands(nv, ev):
@@ -8167,7 +9660,7 @@ def _fix_floating(me, mm_per_unit):
     lab = _vertex_islands(nv, ev)
     cnt = np.bincount(lab)
     out = {"pieces": int(len(cnt)), "fill": 0, "inside": 0, "moved": 0,
-           "dropped": 0, "dropped_list": []}
+           "dropped": 0, "specks": 0, "dropped_list": []}
     if len(cnt) < 2:
         return out
     main = int(cnt.argmax())
@@ -8224,6 +9717,13 @@ def _fix_floating(me, mm_per_unit):
         if len(fi) and np.all(fmat[fi] < 0):
             drop_v[vi] = True
             out["fill"] += 1
+            continue
+        if size < FLOAT_SPECK_MM:
+            drop_v[vi] = True
+            out["specks"] += 1
+            out["dropped_list"].append({"why": "speck", "size_mm": round(size, 2),
+                                        "gap_mm": round(gap * mm_per_unit, 3),
+                                        "at": [round(float(x), 3) for x in P.mean(0)]})
             continue
         pick = fi[:: max(1, len(fi) // 40)]
         sky = _open_sky(t_all, fc[pick] + fn[pick] * 2e-4, fn[pick], 0.0, n_dir=8)
@@ -8363,11 +9863,12 @@ def step_manifold_original(context, work, objs):
         msg += (", parts too small to print kept at their own size")
     fl = info.get("floating")
     if fl and (fl["fill"] or fl["inside"] or fl["moved"] or fl["dropped"]
-               or fl.get("kept_far")):
+               or fl.get("specks") or fl.get("kept_far")):
         msg += (f", loose pieces: {fl['fill']:,} fill chunks and "
                 f"{fl['inside']:,} pieces inside the model removed, "
                 f"{fl['moved']:,} moved onto the hull, {fl['dropped']:,} small "
-                f"far pieces dropped")
+                f"far pieces and {fl.get('specks', 0):,} specks under "
+                f"{FLOAT_SPECK_MM:g} mm dropped")
         if fl.get("kept_far"):
             msg += (f", WARNING: {len(fl['kept_far'])} large pieces still "
                     "float (see the report)")
@@ -8803,6 +10304,7 @@ class SPP_OT_export_bambu_project(bpy.types.Operator):
                 printer, process, filament, p.slicer_tilt_x, p.slicer_tilt_y,
                 p.slicer_tilt_z, arachne=p.slicer_arachne,
                 close_seams_mm=p.slicer_close_seams_mm,
+                stamp=({"size_mm": p.stamp_size_mm} if p.stamp_on else None),
                 log=lambda m: print("Ship Print Prep: Bambu project:", m))
         except Exception as e:
             self.report({"ERROR"}, f"Bambu project: {e}")
@@ -9066,6 +10568,113 @@ class SPP_PT_panel(bpy.types.Panel):
 
     def draw(self, context):
         p = context.scene.spp
+        if p.error_pending:
+            box = self.layout.box()
+            box.alert = True
+            box.label(text="Something went wrong in the last step", icon="ERROR")
+            row = box.row(align=True)
+            row.operator("spp.copy_error_report", icon="COPYDOWN")
+            row.operator("spp.open_issues", icon="URL")
+            row.operator("spp.dismiss_error", text="", icon="X")
+        self.layout.row().prop(p, "ui_mode", expand=True)
+        if p.ui_mode == "SIMPLE":
+            self.draw_simple(context)
+        else:
+            self.draw_advanced(context)
+
+    def draw_simple(self, context):
+        p = context.scene.spp
+        l = self.layout
+        l.prop(p, "source")
+        if p.work:
+            l.label(text=p.work.name, icon="OUTLINER_COLLECTION")
+        hull, weap = (build_groups(p.work, p) if p.work else ([], []))
+
+        box = l.box()
+        box.label(text="Steps 1-6 run automatically")
+        row = box.row(align=True)
+        row.prop(p, "ship_pose_clip")
+        row.operator("spp.pick_ship_pose", text="", icon="VIEWZOOM")
+        row.operator("spp.cargo_pose", text="", icon="PACKAGE")
+        if p.ship_pose_clip:
+            box.prop(p, "ship_pose_frame")
+        box.prop(p, "gear_pose")
+        if hasattr(p, "drop_shut_in_gear") and _gear_pose(p) == "UP":
+            box.prop(p, "drop_shut_in_gear")
+        box.row().prop(p, "simple_route", expand=True)
+        box.prop(p, "target_length_mm")
+        if hull or weap:
+            _draw_recommended(box, p, hull + weap)
+        if p.simple_route == "MANIFOLD":
+            box.row().prop(p, "manifold_method", expand=True)
+            if (p.manifold_method == "ORIGINAL" and p.orig_fuse
+                    and _manifold_module() is None):
+                box.label(text="Fusing needs the manifold library",
+                          icon="ERROR")
+                box.operator("spp.install_manifold", icon="IMPORT")
+            box.prop(p, "auto7_on_build")
+            if p.auto7_on_build:
+                box.prop(p, "auto7_max_min")
+        else:
+            box.row().prop(p, "printer_type", expand=True)
+            if p.printer_type == "FDM":
+                box.prop(p, "nozzle_mm")
+            else:
+                box.prop(p, "resin_min_wall_mm")
+            box.row().prop(p, "fill_mode", expand=True)
+            box.row().prop(p, "pieces", expand=True)
+        row = box.row()
+        row.scale_y = 1.6
+        row.operator("spp.simple_make", icon="PLAY")
+        col = box.column(align=True)
+        col.label(text="While it runs: progress is in the status")
+        col.label(text="bar and in Window > Toggle System Console.")
+        box.operator("spp.export_manifold_stl" if p.simple_route == "MANIFOLD"
+                     else "spp.export_stl", icon="EXPORT")
+
+        box = l.box()
+        box.label(text="10. Colours (multi-filament)")
+        box.prop(p, "n_filaments")
+        box.prop(p, "color_from")
+        box.operator("spp.scan_colors", icon="VIEWZOOM")
+        if len(p.color_groups):
+            col = box.column(align=True)
+            for i, fl in enumerate(p.filaments[:p.n_filaments]):
+                col.prop(fl, "color", text=f"Filament {i + 1}")
+            col = box.column(align=True)
+            col.label(text="Ship area, group, filament number:")
+            for g in p.color_groups:
+                row = col.row(align=True)
+                if p.color_from == "SHADER":
+                    sw = row.row(align=True)
+                    sw.enabled = False
+                    sw.scale_x = 0.3
+                    sw.prop(g, "color", text="")
+                row.label(text=f"{g.area_pct:.0f}%  {g.name}")
+                sub = row.row(align=True)
+                sub.alert = g.filament > p.n_filaments
+                sub.scale_x = 0.45
+                sub.prop(g, "filament", text="")
+        box.operator("spp.color_model", icon="BRUSH_DATA")
+        box.operator("spp.export_obj", icon="EXPORT")
+
+        if p.last_report:
+            box = l.box()
+            box.label(text="Last report")
+            for part in p.last_report.split(" | "):
+                col = box.column(align=True)
+                words, line = part.split(" "), ""
+                for wd in words:
+                    if len(line) + len(wd) > 42:
+                        col.label(text=line)
+                        line = wd
+                    else:
+                        line = (line + " " + wd).strip()
+                if line:
+                    col.label(text=line)
+
+    def draw_advanced(self, context):
+        p = context.scene.spp
         l = self.layout
         l.prop(p, "source")
         if p.work:
@@ -9081,7 +10690,15 @@ class SPP_PT_panel(bpy.types.Panel):
         box = l.box()
         box.label(text="1-3. Prepare")
         step(box, "do_prepare", "spp.prepare")
+        row = box.row(align=True)
+        row.prop(p, "ship_pose_clip")
+        row.operator("spp.pick_ship_pose", text="", icon="VIEWZOOM")
+        row.operator("spp.cargo_pose", text="", icon="PACKAGE")
+        if p.ship_pose_clip:
+            box.prop(p, "ship_pose_frame")
         box.prop(p, "gear_pose")
+        if _gear_pose(p) == "UP":
+            box.prop(p, "drop_shut_in_gear")
         step(box, "do_empties", "spp.clear_empties")
         step(box, "do_hidden", "spp.remove_hidden")
 
@@ -9092,6 +10709,8 @@ class SPP_PT_panel(bpy.types.Panel):
         box.prop(p, "remove_bays")
         box.prop(p, "remove_components")
         box.prop(p, "leave_out_re")
+        box.prop(p, "gear_out_re")
+        box.prop(p, "keep_re")
         row = box.row()
         row.prop(p, "show_rules", text="4. Sorting rules", emboss=False,
                  icon="TRIA_DOWN" if p.show_rules else "TRIA_RIGHT")
@@ -9107,7 +10726,13 @@ class SPP_PT_panel(bpy.types.Panel):
         box.prop(p, "use_decal_group")
         box.prop(p, "use_decal_material")
         if p.use_decal_material:
+            box.prop(p, "use_material_data")
+            if p.use_material_data:
+                box.prop(p, "sb_data_dir")
             box.prop(p, "decal_mat_re")
+            box.prop(p, "decal_check_re")
+            box.prop(p, "decal_under_mm")
+            box.prop(p, "decal_nokeep_re")
             box.prop(p, "remove_damage_faces")
         box.prop(p, "remove_overlays")
         if p.remove_overlays:
@@ -9163,6 +10788,8 @@ class SPP_PT_panel(bpy.types.Panel):
                  text=("Auto-tune seal, resolution + reduce before building"
                        if orig and not fusing7 else
                        "Auto-tune seal + resolution before building"))
+        if p.auto7_on_build:
+            box.prop(p, "auto7_max_min")
         row = box.row()
         row.prop(p, "show_help7", emboss=False, icon="QUESTION")
         if p.show_help7:
@@ -9184,7 +10811,7 @@ class SPP_PT_panel(bpy.types.Panel):
                 if p.manifold_wall_mode != "NONE" else vox_mm * 2.0
             col.label(text=f"Min wall {wall7:.0f} mm at ship scale "
                            f"= {wall7 * k:.2f} mm on the print")
-            if p.manifold_seal_mm * k < 0.5:
+            if p.manifold_seal_mm * k < 0.5 and not p.auto7_on_build:
                 warn = box.column(align=True)
                 warn.alert = True
                 warn.label(text="Seal is under 0.5 mm on the print:", icon="ERROR")
@@ -9321,6 +10948,10 @@ class SPP_PT_panel(bpy.types.Panel):
         row = box.row()
         row.prop(p, "slicer_arachne")
         box.prop(p, "slicer_close_seams_mm")
+        row = box.row()
+        row.prop(p, "stamp_on")
+        if p.stamp_on:
+            row.prop(p, "stamp_size_mm")
         _draw_print_position(box, p)
         box.prop(p, "slicer_tol_mm")
         tgt = check_target(context)
@@ -9353,7 +10984,7 @@ class SPP_PT_panel(bpy.types.Panel):
 
 classes = (
     SPP_ColorGroup, SPP_Filament, SPP_Props, SPP_OT_prepare, SPP_OT_empties, SPP_OT_hidden, SPP_OT_sort,
-    SPP_OT_geometry, SPP_OT_modifiers, SPP_OT_run_all, SPP_OT_purge, SPP_OT_manifold, SPP_OT_export_manifold, SPP_OT_build,
+    SPP_OT_geometry, SPP_OT_modifiers, SPP_OT_run_all, SPP_OT_simple_make, SPP_OT_purge, SPP_OT_manifold, SPP_OT_export_manifold, SPP_OT_build,
     SPP_OT_find_seal7, SPP_OT_find_seal8, SPP_OT_use_recommended_size, SPP_OT_find_res7,
     SPP_OT_find_reduce7, SPP_OT_auto7, SPP_OT_install_manifold,
     SPP_OT_check, SPP_OT_slice_check, SPP_OT_slice_file_check,
@@ -9361,12 +10992,20 @@ classes = (
     SPP_OT_import_bambu_position,
     SPP_OT_reset_print_position, SPP_OT_toggle_view, SPP_OT_heatmap_off, SPP_OT_colors, SPP_OT_scan_colors,
     SPP_OT_export_obj, SPP_OT_export,
+    SPP_OT_copy_error_report, SPP_OT_open_issues, SPP_OT_dismiss_error,
+    SPP_OT_pick_ship_pose, SPP_OT_cargo_pose,
     SPP_PT_panel,
 )
 
 
 def register():
     for c in classes:
+        if issubclass(c, bpy.types.Operator) and hasattr(c, "execute") \
+                and c.bl_idname.startswith("spp.") and c not in (
+                    SPP_OT_copy_error_report, SPP_OT_open_issues,
+                    SPP_OT_dismiss_error, SPP_OT_pick_ship_pose,
+                    SPP_OT_cargo_pose):
+            _guard_execute(c)
         bpy.utils.register_class(c)
     bpy.types.Scene.spp = bpy.props.PointerProperty(type=SPP_Props)
 

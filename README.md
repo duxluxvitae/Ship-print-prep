@@ -1,5 +1,7 @@
 # Ship Print Prep
 
+Current version: **0.12.0** (17 December 2026). See [CHANGELOG.md](CHANGELOG.md) for what's new.
+
 A Blender add-on that turns Star Citizen ships exported with **StarBreaker** into clean, watertight (manifold) models ready for 3D printing, with a Bambu Studio workflow for multi-colour (AMS) prints.
 
 ![What the add-on keeps from a raw import](images/pipeline_titan.jpg)
@@ -18,7 +20,7 @@ The add-on adds a **Ship Prep** tab to the 3D Viewport sidebar with numbered ste
 8. **Build printable model** for FDM or resin, solid or hollow, then export an STL at print scale in mm.
 9. **Check wall thickness** with a heatmap of thin areas.
 10. **Colour model.** Groups the ship's materials into a few filament colours by the colours the game really shows, and exports a coloured OBJ or a Bambu project (.3mf) for the AMS.
-11. **Slicer check.** Slices the model with Bambu Studio and marks the parts that won't print (missing skin, details too thin, islands starting in mid-air), so you can fix them in Blender.
+11. **Slicer check.** Slices the model with Bambu Studio and marks the parts that won't print (missing skin, details too thin, islands starting in mid-air), so you can fix them in Blender. **Export Bambu Project** writes a ready-to-slice .3mf, with a small hidden maker's mark on a flat face of the ship's underside: a flush herringbone patch in the same filament, which you can turn off.
 
 ![Colours compared to the game](images/colours_vs_game_A1.jpg)
 
@@ -26,7 +28,7 @@ The add-on adds a **Ship Prep** tab to the 3D Viewport sidebar with numbered ste
 
 ## Requirements
 
-- **Blender 4.2 or newer**
+- **Blender 4.2 or newer** (0.12.0 was tested on Blender 5.1)
 - A ship exported from Star Citizen with **StarBreaker** and imported into Blender
 - Optional: **Bambu Studio** (for the slicer check and the .3mf export). The add-on finds it in the usual install folders, or you can set the path in the add-on.
 - Optional: the free **manifold3d** library for "Fuse into one solid" in step 7. The add-on has an **Install Manifold Library** button that downloads it (about 1 MB) into Blender's own scripts folder.
@@ -52,7 +54,11 @@ To update, install the new file the same way. It replaces the old one.
 ## Tips
 
 - Built-in damage faces are removed by default. "Fill joints and narrow gaps" is off by default because it can bury fine detail; turn it on if your slicer shows seams between parts.
-- Large ships use a lot of memory in step 7. Save your file before running it.
+- Large ships use a lot of memory in step 7. Save your file before running it. The add-on shows a memory estimate before it starts.
+
+## Known issues
+
+The Starlifter C2, M2 and A2 and the Hull A are parked for now, and very long ships such as the Polaris should be printed longer than 200 mm. See [CHANGELOG.md](CHANGELOG.md) for details.
 
 ## Licence
 

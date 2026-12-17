@@ -2,6 +2,8 @@
 
 This guide walks you from a Star Citizen ship exported with StarBreaker to a file you can slice and print. It assumes you know the basics of Blender: moving the view, selecting objects, and finding things in the Outliner. You don't need to know anything about meshes, modifiers or manifolds.
 
+> **Personal use only.** This add-on isn't affiliated with or endorsed by Cloud Imperium Games, and the ship designs are theirs. Print ships for yourself, but don't share or sell the extracted models, the printable files made from them, or prints.
+
 **Short version:** install the add-on, open the ship's `scene.blend`, pick the ship collection as **Source**, set the **Print length**, click **Make Printable Model**, wait, then export. Everything below explains each part of that and what to do when something goes wrong.
 
 ---

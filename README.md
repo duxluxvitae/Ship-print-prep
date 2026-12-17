@@ -1,6 +1,6 @@
 # Ship Print Prep
 
-Current version: **0.12.0** (17 December 2026). See [CHANGELOG.md](CHANGELOG.md) for what's new.
+Current version: **0.12.1** (17 December 2026). See [CHANGELOG.md](CHANGELOG.md) for what's new.
 
 **New to the add-on? Start with the [step-by-step guide](GUIDE.md).**
 
@@ -30,7 +30,7 @@ The add-on adds a **Ship Prep** tab to the 3D Viewport sidebar with numbered ste
 
 ## Requirements
 
-- **Blender 4.2 or newer** (0.12.0 was tested on Blender 5.1)
+- **Blender 4.2 or newer** (tested on Blender 5.1)
 - A ship exported from Star Citizen with **StarBreaker** and imported into Blender
 - Optional: **Bambu Studio** (for the slicer check and the .3mf export). The add-on finds it in the usual install folders, or you can set the path in the add-on.
 - Optional: the free **manifold3d** library for "Fuse into one solid" in step 7. The add-on has an **Install Manifold Library** button that downloads it (about 1 MB) into Blender's own scripts folder.

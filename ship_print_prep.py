@@ -60,7 +60,7 @@
 bl_info = {
     "name": "Ship Print Prep",
     "author": "Jack Burton + Claude",
-    "version": (0, 12, 0),
+    "version": (0, 12, 1),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar > Ship Prep",
     "description": "Clean StarBreaker ship imports and prepare them for 3D printing",
@@ -631,6 +631,15 @@ class SPP_Props(bpy.types.PropertyGroup):
         description="Size of each square of the maker's mark (the mark is "
                     "twice as long). Made smaller (down to half) if there is "
                     "no room")
+    tag_on: bpy.props.BoolProperty(
+        name="File tag", default=True,
+        description="Write 'Ship Print Prep' with the version, ship and date "
+                    "into exported files (STL header, 3MF metadata, OBJ comment)")
+    fingerprint_on: bpy.props.BoolProperty(
+        name="Fingerprint", default=True,
+        description="Nudge every point of exported files by under a "
+                    "thousandth of a millimetre in a pattern the add-on can "
+                    "recognise later. Invisible and harmless to the print")
     slicer_arachne: bpy.props.BoolProperty(
         name="Arachne walls", default=True,
         description="Slice with the Arachne wall generator (prints thinner "
@@ -4217,6 +4226,250 @@ def _write_stl(path, tris):
         fh.write(rec.tobytes())
 
 
+# File tag and fingerprint (v0.12.1). Every exported file gets a short tag
+# (STL header, 3MF metadata, OBJ comment) and an invisible fingerprint: each
+# vertex's X is nudged by at most 0.0007 mm so that round(X / 0.0001 mm) mod 7
+# matches a hash of its Y and Z. Shared corners get the same nudge, so the
+# mesh stays closed. A file from anything else matches on about 1 in 7
+# vertices; a fingerprinted one on nearly all. It lasts while the file's own
+# coordinates are kept (not after a re-export by another program).
+_FP_UNIT = 1e-4
+_FP_MOD = 7
+_FP_BUCKET = 0.01
+
+
+def _fp_want(y, z):
+    by = np.round(np.asarray(y, dtype=np.float64) / _FP_BUCKET).astype(np.int64)
+    bz = np.round(np.asarray(z, dtype=np.float64) / _FP_BUCKET).astype(np.int64)
+    return ((by * 73856093) ^ (bz * 19349663)) % _FP_MOD
+
+
+def _fp_apply(v):
+    """Fingerprint an (n, 3) array of coordinates in mm (a new array)."""
+    v = np.array(v, dtype=np.float64)
+    if len(v) == 0:
+        return v
+    n = np.round(v[:, 0] / _FP_UNIT).astype(np.int64)
+    d = (_fp_want(v[:, 1], v[:, 2]) - n) % _FP_MOD
+    d = np.where(d > _FP_MOD // 2, d - _FP_MOD, d)
+    v[:, 0] = (n + d) * _FP_UNIT
+    return v
+
+
+def _fp_apply_safe(v, tris, quant):
+    """Fingerprint unique vertices 'v' of a mesh with triangles 'tris'
+    (indices), leaving in place any vertex whose nudge would merge it with
+    another one or flip or flatten a triangle. 'quant' turns coordinates into
+    what the file will hold (float32 for STL, 6 decimals for text)."""
+    v = np.asarray(v, dtype=np.float64)
+    tris = np.asarray(tris, dtype=np.int64)
+    new = _fp_apply(v)
+    keep = np.zeros(len(v), bool)
+    if len(tris):
+        n0 = np.cross(v[tris[:, 1]] - v[tris[:, 0]], v[tris[:, 2]] - v[tris[:, 0]])
+        has_area = np.linalg.norm(n0, axis=1) > 0
+    cur = quant(new)
+    for _ in range(10):
+        cur = quant(np.where(keep[:, None], v, new))
+        c = np.ascontiguousarray(cur + 0.0)     # +0.0 folds -0.0 into 0.0
+        _, inv, cnt = np.unique(c.view(np.dtype((np.void, c.dtype.itemsize * 3))).ravel(),
+                                return_inverse=True, return_counts=True)
+        bad = cnt[inv.ravel()] > 1
+        if len(tris):
+            n1 = np.cross(cur[tris[:, 1]] - cur[tris[:, 0]], cur[tris[:, 2]] - cur[tris[:, 0]])
+            badt = ((n0 * n1).sum(1) <= 0) & has_area
+            bad[tris[badt].ravel()] = True
+        bad &= ~keep
+        if not bad.any():
+            break
+        keep |= bad
+    return cur
+
+
+def _q32(v):
+    return np.asarray(v, dtype=np.float64).astype(np.float32).astype(np.float64)
+
+
+def _q6(v):
+    return np.round(np.asarray(v, dtype=np.float64), 6)
+
+
+def _fp_score(v):
+    """Share of distinct vertices that carry the fingerprint (0..1), allowing
+    for the whole model having been moved along X (Bambu Studio re-centres
+    the mesh when it saves a project)."""
+    v = np.unique(np.asarray(v, dtype=np.float64).reshape(-1, 3), axis=0)
+    if len(v) == 0:
+        return 0.0, 0
+    d = np.mod(v[:, 0] / _FP_UNIT - _fp_want(v[:, 1], v[:, 2]), _FP_MOD)
+    h, e = np.histogram(d, bins=70, range=(0, _FP_MOD))
+    k = int(np.argmax(np.convolve(np.r_[h, h[:9]], np.ones(10), "valid")[:70]))
+    c = e[k] + 0.5
+    ok = np.abs((d - c + 3.5) % _FP_MOD - 3.5) <= 0.5
+    return float(ok.mean()), len(v)
+
+
+def _spp_tag_text(name=""):
+    ver = ".".join(str(x) for x in bl_info["version"])
+    return (f"Ship Print Prep {ver}" + (f" | {name}" if name else "")
+            + time.strftime(" | %Y-%m-%d"))
+
+
+def _tag_stl(path, name="", fingerprint=True, tag=True):
+    """Tag and fingerprint a binary STL written by Blender or the add-on."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    if len(data) < 84:
+        return False
+    n = int(np.frombuffer(data, "<u4", 1, 80)[0])
+    if 84 + n * 50 != len(data):
+        return False                        # ASCII STL: left alone
+    rec = np.frombuffer(data, dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")],
+                        count=n, offset=84).copy()
+    if fingerprint and n:
+        uv, inv = np.unique(rec["v"].reshape(-1, 3), axis=0, return_inverse=True)
+        cur = _fp_apply_safe(uv.astype(np.float64), inv.reshape(-1, 3), _q32)
+        rec["v"] = cur[inv.ravel()].astype(np.float32).reshape(-1, 3, 3)
+    head = data[:80]
+    if tag:
+        head = _spp_tag_text(name).encode("ascii", "replace")[:80].ljust(80, b" ")
+        if head[:5].lower() == b"solid":
+            head = b"_" + head[1:]
+    with open(path, "wb") as fh:
+        fh.write(head + np.uint32(n).tobytes() + rec.tobytes())
+    return True
+
+
+def _tag_obj(path, name="", fingerprint=True, tag=True):
+    """Tag and fingerprint an OBJ file (its 'v' lines)."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.readlines()
+    idx = [i for i, ln in enumerate(lines) if ln.startswith("v ")]
+    if fingerprint and idx:
+        v = np.array([[float(x) for x in lines[i].split()[1:4]] for i in idx])
+        faces = []
+        for ln in lines:
+            if ln.startswith("f "):
+                f = [int(t.split("/")[0]) for t in ln.split()[1:]]
+                f = [k - 1 if k > 0 else len(v) + k for k in f]
+                faces += [(f[0], f[j], f[j + 1]) for j in range(1, len(f) - 1)]
+        tris = np.array(faces, dtype=np.int64).reshape(-1, 3)
+        uq, inv = np.unique(_q6(v), axis=0, return_inverse=True)
+        inv = inv.ravel()
+        cur = _fp_apply_safe(uq, inv[tris], _q6)
+        v = cur[inv]
+        for i, (x, y, z) in zip(idx, v):
+            rest = lines[i].split()[4:]
+            lines[i] = f"v {x:.6f} {y:.6f} {z:.6f}" + ("".join(" " + r for r in rest)) + "\n"
+    if tag:
+        lines.insert(0, "# " + _spp_tag_text(name) + "\n")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.writelines(lines)
+    return True
+
+
+_VERT_RE = re.compile(r'<vertex x="([-0-9.eE+]+)" y="([-0-9.eE+]+)" z="([-0-9.eE+]+)"\s*/>')
+
+
+_TRI_RE = re.compile(r'<triangle v1="(\d+)" v2="(\d+)" v3="(\d+)"')
+_VERTS_BLOCK_RE = re.compile(r"(<vertices>)(.*?)(</vertices>)(.*?)(</triangles>|</mesh>)", re.S)
+
+
+def _fp_mesh_text(m):
+    """Fingerprint one <vertices>...</vertices><triangles>... block. Y and Z
+    stay exactly as written; X is rewritten only where it is nudged."""
+    vt = _VERT_RE.findall(m.group(2))
+    if not vt:
+        return m.group(0)
+    v = np.array(vt, dtype=np.float64)
+    tris = np.array(_TRI_RE.findall(m.group(4)), dtype=np.int64).reshape(-1, 3)
+    uq, inv = np.unique(v, axis=0, return_inverse=True)
+    inv = inv.ravel()
+    cur = _fp_apply_safe(uq, inv[tris] if len(tris) else tris, lambda a: np.asarray(a, dtype=np.float64))[inv]
+    moved = cur[:, 0] != v[:, 0]
+    body = "".join(
+        f'<vertex x="{nx:.4f}" y="{y}" z="{z}"/>' if mv else f'<vertex x="{x}" y="{y}" z="{z}"/>'
+        for (x, y, z), nx, mv in zip(vt, cur[:, 0].tolist(), moved.tolist()))
+    return m.group(1) + body + m.group(3) + m.group(4) + m.group(5)
+
+
+def _tag_3mf(path, name="", fingerprint=True, tag=True):
+    """Tag and fingerprint a Bambu project: the vertices of its mesh files
+    (in the file's own coordinates) and a metadata entry in the main model
+    file."""
+    import os, zipfile, shutil, tempfile
+    tmp = tempfile.mktemp(suffix=".3mf", dir=os.path.dirname(path))
+    with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:
+        for it in zin.infolist():
+            data = zin.read(it.filename)
+            if it.filename.startswith("3D/") and it.filename.endswith(".model"):
+                txt = data.decode("utf-8")
+                if fingerprint:
+                    txt = _VERTS_BLOCK_RE.sub(_fp_mesh_text, txt)
+                if tag and it.filename == "3D/3dmodel.model":
+                    t = _spp_tag_text(name).replace("&", "&amp;").replace("<", "&lt;").replace('"', "&quot;")
+                    m = re.search(r"<model\b[^>]*>", txt)
+                    if m:
+                        head = m.group(0)
+                        if "xmlns:spp=" not in head:
+                            head = head[:-1] + ' xmlns:spp="http://schemas.shipprintprep/2026"' + ">"
+                        txt = (txt[:m.start()] + head + f'\n <metadata name="spp:Maker">{t}</metadata>'
+                               + txt[m.end():])
+                data = txt.encode("utf-8")
+            zout.writestr(it, data)
+    shutil.move(tmp, path)
+    return True
+
+
+def check_file_fingerprint(path):
+    """Look for the add-on's tag and fingerprint in an STL, OBJ or 3MF.
+    Returns a dict: tag (text or None), share (0..1), vertices, verdict."""
+    import zipfile
+    low = path.lower()
+    tag, verts = None, np.zeros((0, 3))
+    if low.endswith(".3mf"):
+        z = zipfile.ZipFile(path)
+        vs = []
+        for nm in z.namelist():
+            if nm.startswith("3D/") and nm.endswith(".model"):
+                txt = z.read(nm).decode("utf-8", "replace")
+                m = re.search(r'<metadata name="spp:Maker">([^<]*)</metadata>', txt)
+                if m:
+                    tag = m.group(1)
+                vs += [[float(a), float(b), float(c)] for a, b, c in _VERT_RE.findall(txt)]
+        verts = np.array(vs) if vs else verts
+    elif low.endswith(".obj"):
+        vs = []
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                if ln.startswith("v "):
+                    vs.append([float(x) for x in ln.split()[1:4]])
+                elif ln.startswith("# Ship Print Prep"):
+                    tag = ln[2:].strip()
+        verts = np.array(vs) if vs else verts
+    else:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        n = int(np.frombuffer(data, "<u4", 1, 80)[0]) if len(data) >= 84 else 0
+        if n and 84 + n * 50 == len(data):
+            rec = np.frombuffer(data, dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")],
+                                count=n, offset=84)
+            verts = rec["v"].reshape(-1, 3).astype(np.float64)
+            h = data[:80].decode("ascii", "replace")
+            if "Ship Print Prep" in h:
+                tag = h.strip().lstrip("_").strip()
+    share, nv = _fp_score(verts)
+    if nv < 50:
+        verdict = "too few points to tell"
+    elif share > 0.6:
+        verdict = "fingerprint found"
+    elif share > 0.3:
+        verdict = "partly there (the file may have been edited)"
+    else:
+        verdict = "no fingerprint"
+    return {"tag": tag, "share": share, "vertices": nv, "verdict": verdict}
+
+
 def _gcode_lines(path):
     """Lines of a G-code file, or of the G-code inside a sliced Bambu
     project (.gcode.3mf / .3mf)."""
@@ -5046,7 +5299,8 @@ def _add_stamp_to_3mf(path, co, tv, rot=None, size_mm=6.0, log=print):
 
 def export_bambu_project(ob, mm_per_unit, path, exe, printer, process, filament,
                          tilt_x=0.0, tilt_y=0.0, tilt_z=0.0, arachne=True,
-                         close_seams_mm=0.4, stamp=None, log=print):
+                         close_seams_mm=0.4, stamp=None, tag=True,
+                         fingerprint=True, ship_name="", log=print):
     """Write a Bambu Studio project (.3mf) with the model turned to the print
     position and standing in the middle of the plate, and the printer,
     process and filament presets in it, with Arachne walls (if asked) and
@@ -5124,6 +5378,11 @@ def export_bambu_project(ob, mm_per_unit, path, exe, printer, process, filament,
             note = None
             log(f"stamp: left out ({e})")
         changed.append("maker's mark added" if note else "no room for the maker's mark")
+    if tag or fingerprint:
+        try:
+            _tag_3mf(path, ship_name or name, fingerprint, tag)
+        except Exception as e:      # noqa: BLE001 - the project is still fine
+            log(f"tag: left out ({e})")
     return {"path": path, "changed": changed, "size_mm": [round(float(v), 1) for v in size],
             "process": process, "printer": printer}
 
@@ -10082,6 +10341,7 @@ class SPP_OT_export_manifold(bpy.types.Operator):
             path = os.path.join(self.directory, f"{ship}_{fn}.stl")
             bpy.ops.wm.stl_export(filepath=path, export_selected_objects=True,
                                   global_scale=mm)
+            _tag_stl(path, ship, p.fingerprint_on, p.tag_on)
             done.append(os.path.basename(path))
         return _finish(self, context, "Exported " + ", ".join(done))
 
@@ -10305,6 +10565,8 @@ class SPP_OT_export_bambu_project(bpy.types.Operator):
                 p.slicer_tilt_z, arachne=p.slicer_arachne,
                 close_seams_mm=p.slicer_close_seams_mm,
                 stamp=({"size_mm": p.stamp_size_mm} if p.stamp_on else None),
+                tag=p.tag_on, fingerprint=p.fingerprint_on,
+                ship_name=re.sub(r"[^A-Za-z0-9 _-]+", "", work.name.replace("SPP Work - ", "")).strip(),
                 log=lambda m: print("Ship Print Prep: Bambu project:", m))
         except Exception as e:
             self.report({"ERROR"}, f"Bambu project: {e}")
@@ -10333,6 +10595,34 @@ class SPP_OT_toggle_mark_options(bpy.types.Operator):
             for area in win.screen.areas:
                 if area.type == "VIEW_3D":
                     area.tag_redraw()
+        return {"FINISHED"}
+
+
+class SPP_OT_check_fingerprint(bpy.types.Operator):
+    bl_idname = "spp.check_fingerprint"
+    bl_label = "Check a File for the Fingerprint"
+    bl_description = ("Look for the Ship Print Prep tag and fingerprint in an "
+                      "STL, OBJ or 3MF file")
+    bl_options = {"INTERNAL"}
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    filter_glob: bpy.props.StringProperty(default="*.stl;*.obj;*.3mf", options={"HIDDEN"})
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, context):
+        import os
+        try:
+            r = check_file_fingerprint(self.filepath)
+        except Exception as e:      # noqa: BLE001 - shown to the user
+            self.report({"ERROR"}, f"Could not read {os.path.basename(self.filepath)}: {e}")
+            return {"CANCELLED"}
+        msg = (f"{os.path.basename(self.filepath)}: {r['verdict']} "
+               f"({r['share'] * 100:.0f}% of {r['vertices']:,} points; "
+               f"about 14% is chance), tag: {r['tag'] or 'none'}")
+        print("Ship Print Prep:", msg)
+        self.report({"INFO"}, msg)
         return {"FINISHED"}
 
 
@@ -10484,6 +10774,7 @@ class SPP_OT_export_obj(bpy.types.Operator):
                 forward_axis="Y", up_axis="Z", export_materials=True,
                 export_normals=False, export_uv=False,
                 export_triangulated_mesh=True)
+            _tag_obj(path, ship, p.fingerprint_on, p.tag_on)
             done.append(os.path.basename(path))
         return _finish(self, context, "Exported " + ", ".join(done))
 
@@ -10519,6 +10810,8 @@ class SPP_OT_export(bpy.types.Operator):
             path = os.path.join(self.directory, f"{ship}_{fn}.stl")
             bpy.ops.wm.stl_export(filepath=path, export_selected_objects=True,
                                   global_scale=float(o.get("spp_mm_per_unit", 1.0)))
+            p = context.scene.spp
+            _tag_stl(path, ship, p.fingerprint_on, p.tag_on)
             done.append(os.path.basename(path))
         return _finish(self, context, "Exported " + ", ".join(done))
 
@@ -10974,6 +11267,10 @@ class SPP_PT_panel(bpy.types.Panel):
             row.prop(p, "stamp_on")
             if p.stamp_on:
                 row.prop(p, "stamp_size_mm")
+            row = box.row()
+            row.prop(p, "tag_on")
+            row.prop(p, "fingerprint_on")
+            box.operator("spp.check_fingerprint", icon="VIEWZOOM")
         _draw_print_position(box, p)
         box.prop(p, "slicer_tol_mm")
         tgt = check_target(context)
@@ -11010,7 +11307,7 @@ classes = (
     SPP_OT_find_seal7, SPP_OT_find_seal8, SPP_OT_use_recommended_size, SPP_OT_find_res7,
     SPP_OT_find_reduce7, SPP_OT_auto7, SPP_OT_install_manifold,
     SPP_OT_check, SPP_OT_slice_check, SPP_OT_slice_file_check,
-    SPP_OT_export_bambu_project, SPP_OT_toggle_mark_options,
+    SPP_OT_export_bambu_project, SPP_OT_toggle_mark_options, SPP_OT_check_fingerprint,
     SPP_OT_import_bambu_position,
     SPP_OT_reset_print_position, SPP_OT_toggle_view, SPP_OT_heatmap_off, SPP_OT_colors, SPP_OT_scan_colors,
     SPP_OT_export_obj, SPP_OT_export,

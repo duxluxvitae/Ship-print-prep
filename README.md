@@ -2,6 +2,8 @@
 
 Current version: **0.12.0** (17 December 2026). See [CHANGELOG.md](CHANGELOG.md) for what's new.
 
+**New to the add-on? Start with the [step-by-step guide](GUIDE.md).**
+
 A Blender add-on that turns Star Citizen ships exported with **StarBreaker** into clean, watertight (manifold) models ready for 3D printing, with a Bambu Studio workflow for multi-colour (AMS) prints.
 
 ![What the add-on keeps from a raw import](images/pipeline_titan.jpg)
@@ -45,11 +47,12 @@ To update, install the new file the same way. It replaces the old one.
 
 ## Quick start
 
-1. Import your StarBreaker ship into Blender.
-2. In the **Ship Prep** tab, pick the ship's collection in step 1.
-3. Click **Run Ticked Steps** to do steps 1 to 6.
-4. In step 7, click **Auto Settings**, then **Make Manifold**.
-5. Build the printable model in step 8 at your print size and export the STL, or colour it in step 10 and export for Bambu Studio.
+1. Open the `scene.blend` that StarBreaker exported for your ship (open it in place, so the add-on can find the animations and material data next to it).
+2. In the **Ship Prep** tab (Simple mode), set **Source** to the ship's collection.
+3. Set the **Print length** and click **Make Printable Model**. It runs steps 1 to 6 and then step 7 with auto-tune.
+4. Export the STL, or switch to **Advanced** for colours (step 10), the slicer check and the Bambu project export (step 11).
+
+The [step-by-step guide](GUIDE.md) explains every step and setting, and what to do when something goes wrong.
 
 ## Tips
 

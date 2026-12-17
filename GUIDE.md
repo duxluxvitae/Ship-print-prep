@@ -1,4 +1,4 @@
-# Ship Print Prep: step-by-step guide (v0.12.0)
+# Ship Print Prep: step-by-step guide (v0.12.1)
 
 This guide walks you from a Star Citizen ship exported with StarBreaker to a file you can slice and print. It assumes you know the basics of Blender: moving the view, selecting objects, and finding things in the Outliner. You don't need to know anything about meshes, modifiers or manifolds.
 
@@ -15,7 +15,7 @@ This guide walks you from a Star Citizen ship exported with StarBreaker to a fil
 5. [Advanced mode: every step](#5-advanced-mode-every-step)
 6. [Colours and the Bambu project](#6-colours-and-the-bambu-project)
 7. [Common problems](#7-common-problems)
-8. [Known issues in 0.12.0](#8-known-issues-in-0120)
+8. [Known issues in 0.12](#8-known-issues-in-012)
 9. [Reporting a problem](#9-reporting-a-problem)
 
 ---
@@ -103,7 +103,7 @@ You can run a step on its own, look at the result, change a setting and run it a
 
 - **1. Working Copy + Metadata:** copies the ship into `SPP Work - <ship>` and reads StarBreaker's metadata. The **Ship pose** and **Landing gear** settings (see Simple mode above) apply here, so set them before running step 1.
 
-  How gear **Up** works in 0.12.0: each leg gets the animation clip and frame that tuck it highest into the hull. A clip that also moves big parts of the ship (wings, hull legs) is never used as a stow pose. Gear pieces the animation doesn't move are left out, so no loose pistons hang under the belly. Gear doors go with the stow pose only when the pose closes them.
+  How gear **Up** works since 0.12.0: each leg gets the animation clip and frame that tuck it highest into the hull. A clip that also moves big parts of the ship (wings, hull legs) is never used as a stow pose. Gear pieces the animation doesn't move are left out, so no loose pistons hang under the belly. Gear doors go with the stow pose only when the pose closes them.
 - **2. Clear Empties (Keep Transforms):** removes StarBreaker's helper empties without moving anything.
 - **3. Remove Hidden:** removes objects that were hidden in the import (damaged states, alternate parts).
 
@@ -207,7 +207,7 @@ A small "unprinted" percentage is normal; it varies by about ±0.2% between runs
 
 **"Pick the source collection first".** Set **Source** at the top of the panel to the ship's collection.
 
-**The landing gear stayed down / bay doors are open.** Not every ship's export has animations that put the gear away cleanly (see [Known issues](#8-known-issues-in-0120)). Options: set **Landing gear** to **Down** or **Leave out**, or name the stray parts in **Gear to leave out (names)** in step 4 and run again from step 1.
+**The landing gear stayed down / bay doors are open.** Not every ship's export has animations that put the gear away cleanly (see [Known issues](#8-known-issues-in-012)). Options: set **Landing gear** to **Down** or **Leave out**, or name the stray parts in **Gear to leave out (names)** in step 4 and run again from step 1.
 
 **A part sticks out or floats.** Find its name (click it, read the Outliner) and put it in **Leave out (names)** in step 4. If the step 7 report names floating pieces, look at them before printing.
 
@@ -229,7 +229,7 @@ A small "unprinted" percentage is normal; it varies by about ±0.2% between runs
 
 **Something went wrong.** See [Reporting a problem](#9-reporting-a-problem).
 
-## 8. Known issues in 0.12.0
+## 8. Known issues in 0.12
 
 - **Starlifter C2, M2 and A2 (parked):** the game's own records point these ships' thrusters at the Freelancer's models, so StarBreaker exports Freelancer engines that stick out too far. Fixing it needs a model swap that isn't possible yet. The C2's rear ramp bay also needs a look.
 - **Hull A (parked):** the exported gear and cargo animations are broken, so the cargo mode can't be posed correctly yet.

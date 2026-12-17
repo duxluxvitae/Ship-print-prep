@@ -196,9 +196,8 @@ A small "unprinted" percentage is normal; it varies by about ±0.2% between runs
 
 **Export Bambu Project (.3mf)** writes a ready-to-slice Bambu Studio project: turned to your print position, centred on the plate, with your presets, Arachne walls (if ticked), and narrow seams closed on every layer (**Close seams narrower than**, 0.4 mm by default) so door edges and panel lines print flush. Open it in Bambu Studio and slice.
 
-**Maker's mark.** By default the project adds a small hidden mark on a flat face of the ship's underside: two 6 mm squares where the bottom lines run at 45 and 135 degrees, so it shows only as a tiny herringbone patch in the sheen. It's flush, prints in the same filament, and doesn't change the ship's mesh (it's a slicer setting on two invisible modifier volumes).
+**Maker's mark.** The project adds a small hidden mark on a flat face of the ship's underside: two 6 mm squares where the bottom lines run at 45 and 135 degrees, so it shows only as a tiny herringbone patch in the sheen. It's flush, prints in the same filament, and doesn't change the ship's mesh (it's a slicer setting on two invisible modifier volumes).
 
-- Turn it off with the **Maker's mark** tick box in step 11, or change **Mark size (mm)**.
 - It's never put on top. If the ship is printed upside down, or there's no flat face big enough underneath, it's left out and the export tells you.
 - Plain STL and OBJ exports never have the mark.
 

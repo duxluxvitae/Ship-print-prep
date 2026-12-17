@@ -22,7 +22,7 @@ The add-on adds a **Ship Prep** tab to the 3D Viewport sidebar with numbered ste
 8. **Build printable model** for FDM or resin, solid or hollow, then export an STL at print scale in mm.
 9. **Check wall thickness** with a heatmap of thin areas.
 10. **Colour model.** Groups the ship's materials into a few filament colours by the colours the game really shows, and exports a coloured OBJ or a Bambu project (.3mf) for the AMS.
-11. **Slicer check.** Slices the model with Bambu Studio and marks the parts that won't print (missing skin, details too thin, islands starting in mid-air), so you can fix them in Blender. **Export Bambu Project** writes a ready-to-slice .3mf, with a small hidden maker's mark on a flat face of the ship's underside: a flush herringbone patch in the same filament, which you can turn off.
+11. **Slicer check.** Slices the model with Bambu Studio and marks the parts that won't print (missing skin, details too thin, islands starting in mid-air), so you can fix them in Blender. **Export Bambu Project** writes a ready-to-slice .3mf, with a small hidden maker's mark on a flat face of the ship's underside: a flush herringbone patch in the same filament.
 
 ![Colours compared to the game](images/colours_vs_game_A1.jpg)
 

@@ -1,5 +1,8 @@
 # Ship Print Prep - changelog
 
+## 0.12.1 (17 Dec 2026)
+- Export and step 11 panel tidy-ups. No change to how models are built.
+
 ## 0.12.0 (17 Dec 2026) - changes since 0.11.21
 
 ### Landing gear and doors

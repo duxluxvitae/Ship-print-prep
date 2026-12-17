@@ -69,4 +69,4 @@ GPL-3.0, like Blender itself. See [LICENSE](LICENSE).
 
 Star Citizen and its ships are trademarks of Cloud Imperium Games. This add-on is a fan-made tool and isn't affiliated with or endorsed by Cloud Imperium Games. It doesn't include any game assets: you need to export ships yourself.
 
-**For personal, non-commercial use.** The ship designs belong to Cloud Imperium Games. Print ships for yourself, but don't share or sell the extracted models, the printable files made from them, or prints. Sharing photos of your prints is fine under CIG's [fan kit](https://robertsspaceindustries.com/fankit) rules.
+**For personal, non-commercial use.** The ship designs belong to Cloud Imperium Games. Print ships for yourself, but don't share or sell the extracted models or the printable files made from them, and don't sell prints. Sharing photos of your prints is fine under CIG's [fan kit](https://robertsspaceindustries.com/fankit) rules.
